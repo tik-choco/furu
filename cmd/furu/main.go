@@ -24,8 +24,9 @@ import (
 )
 
 const usage = `使い方
-  furu [--no-update] [--no-pull] [Claude の引数 ...]  確認後、Claude を起動（利用枠切れなら Codex）
+  furu [--no-update] [--no-pull] [Claude の引数 ...]  確認後、Claude を起動（利用不可なら Codex / agy）
   furu codex [Codex の引数 ...]                      Codex を司令塔として起動
+  furu agy [agy の引数 ...]                          agy を司令塔として起動
   furu codex --from-claude <session-id|transcript.jsonl> Claude の会話を移行して再開
   furu doctor                                       バージョンとログイン状態を表示
   furu update                                       古い CLI を更新
@@ -59,7 +60,8 @@ func run(args []string) (int, error) {
 			}
 			return 0, nil
 		case "doctor":
-			preflight.Check(preflight.Options{Versions: true, Login: true}, os.Stdout, os.Stderr)
+			result := preflight.Check(preflight.Options{Versions: true, Login: true}, os.Stdout, os.Stderr)
+			preflight.CheckAgyLogin(result.AgyPath, os.Stderr)
 			cfg, _, err := config.Load()
 			if err != nil {
 				return 1, err
@@ -80,6 +82,15 @@ func run(args []string) (int, error) {
 	usageStore := usagepkg.New(path)
 	if len(args) > 0 {
 		switch args[0] {
+		case "agy":
+			agyPath, err := exec.LookPath("agy")
+			if err != nil {
+				return 1, fmt.Errorf("agy: PATH に見つかりません: %w", err)
+			}
+			commit := commitcmd.Resolve(cfg.CommitCommand)
+			showCommit(commit)
+			defer refreshAndPoll(cfg, usageStore, cliPaths())()
+			return launch.RunAgy(agyPath, cfg, commit, args[1:])
 		case "codex":
 			codexPath, err := exec.LookPath("codex")
 			if err != nil {
@@ -87,6 +98,7 @@ func run(args []string) (int, error) {
 			}
 			commit := commitcmd.Resolve(cfg.CommitCommand)
 			showCommit(commit)
+			defer refreshAndPoll(cfg, usageStore, cliPaths())()
 			if len(args) > 1 && args[1] == "--from-claude" {
 				if len(args) != 3 {
 					return 1, fmt.Errorf("usage: furu codex --from-claude <session-id|transcript.jsonl>")
@@ -106,9 +118,13 @@ func run(args []string) (int, error) {
 			fmt.Fprintln(os.Stdout, path)
 			encoder := json.NewEncoder(os.Stdout)
 			encoder.SetIndent("", "  ")
+			allowPremium := cfg.PremiumModelsAllowed()
+			cfg.AllowPremiumModels = &allowPremium
 			if err := encoder.Encode(cfg); err != nil {
 				return 1, err
 			}
+			catalog, _ := models.ReadCache(cachePath)
+			models.PrintPremiumWarnings(os.Stdout, cfg, catalog)
 			commit := commitcmd.Resolve(cfg.CommitCommand)
 			command := commit.Command
 			if command == "" {
@@ -128,13 +144,21 @@ func run(args []string) (int, error) {
 			if len(args) == 1 {
 				cl, _ := exec.LookPath("claude")
 				cx, _ := exec.LookPath("codex")
-				usageStore.RefreshBoth(context.Background(), cl, cx, true)
+				ag, _ := exec.LookPath("agy")
+				usageStore.RefreshAll(context.Background(), cl, cx, ag, true)
 			}
 			fmt.Fprintln(os.Stdout, usageStore.Summary(time.Now()))
 			usageStore.PrintStats(os.Stdout)
 			return 0, nil
 		case "usage-statusline":
 			return 0, usageStore.StatusLine(os.Stdin, os.Stdout, time.Now())
+		case "agy-statusline":
+			return 0, usageStore.AgyStatusLine(os.Stdin, os.Stdout, time.Now())
+		case "agy-usage-hook":
+			if len(args) != 2 {
+				return 1, fmt.Errorf("usage: furu agy-usage-hook <state>")
+			}
+			return 0, usageStore.AgyHook(args[1], os.Stdin, os.Stdout, time.Now())
 		case "usage-hook":
 			var input struct {
 				Event string `json:"hook_event_name"`
@@ -161,28 +185,26 @@ func run(args []string) (int, error) {
 	preflight.ShowModels(cfg, cachePath, result.CodexPath, !noUpdate, os.Stdout, os.Stderr)
 	commit := commitcmd.Resolve(cfg.CommitCommand)
 	showCommit(commit)
-	var claudeUsage, codexUsage usagepkg.Snapshot
+	var claudeUsage, codexUsage, agyUsage usagepkg.Snapshot
 	if cfg.AdaptiveEnabled() {
-		claudeUsage, codexUsage = usageStore.RefreshBoth(context.Background(), result.ClaudePath, result.CodexPath, false)
+		claudeUsage, codexUsage, agyUsage = usageStore.RefreshAll(context.Background(), result.ClaudePath, result.CodexPath, result.AgyPath, false)
 		fmt.Fprintln(os.Stderr, usageStore.Summary(time.Now()))
 	}
-	fallback, fallbackArgs, err := codexFallback(result, claudeUsage, codexUsage, cfg.Orchestrator.Model, claudeArgs, time.Now())
+	routingCfg := cfg
+	configured, _ := cfg.GatePremium("claude", cfg.Orchestrator)
+	if result.AgyPath != "" && !agyUsage.Unavailable && claudeUnavailableReason(result, claudeUsage, configured.Model, claudeArgs, time.Now()) != "" {
+		routingCfg.OrchestratorAgy, _ = launch.AgyCatalog(result.AgyPath).Select(cfg.OrchestratorAgy, true)
+	}
+	backend, reason, fallbackArgs, err := orchestratorFallback(result, claudeUsage, codexUsage, agyUsage, routingCfg, claudeArgs, time.Now())
 	if err != nil {
 		return 1, err
 	}
-	if fallback != "" {
-		fmt.Fprintf(os.Stderr, "furu: %s。Codex を司令塔として起動します。\n", fallback)
-	}
+	fmt.Fprintf(os.Stderr, "furu: %s。%s を司令塔として起動します。\n", reason, backend)
 	if !noPull && cfg.GitSyncEnabled() {
 		gitsync.Run(os.Stdin, os.Stderr, stdinIsTerminal())
 	}
-	if cfg.AdaptiveEnabled() {
-		ctx, cancel := context.WithCancel(context.Background())
-		done := make(chan struct{})
-		go func() { defer close(done); usageStore.Poll(ctx, result.ClaudePath, result.CodexPath) }()
-		defer func() { cancel(); <-done }()
-	}
-	if fallback != "" {
+	defer pollUsage(cfg, usageStore, result)()
+	if backend != "claude" {
 		if len(fallbackArgs) == 2 && fallbackArgs[0] == "--from-claude" {
 			cwd, err := os.Getwd()
 			if err != nil {
@@ -192,7 +214,13 @@ func run(args []string) (int, error) {
 			if err != nil {
 				return 1, err
 			}
+			if backend == "agy" {
+				return resumeAgyHandoff(result.AgyPath, cfg, commit, event)
+			}
 			return resumeHandoff(result.CodexPath, cfg, commit, event)
+		}
+		if backend == "agy" {
+			return launch.RunAgy(result.AgyPath, cfg, commit, fallbackArgs)
 		}
 		return launch.RunCodex(result.CodexPath, cfg, commit, fallbackArgs)
 	}
@@ -200,6 +228,33 @@ func run(args []string) (int, error) {
 		return runClaudeWithHandoff(result.ClaudePath, cfg, commit, usageStore, claudeArgs)
 	}
 	return launch.Run(result.ClaudePath, cfg, commit, claudeArgs)
+}
+
+func cliPaths() preflight.Result {
+	cl, _ := exec.LookPath("claude")
+	cx, _ := exec.LookPath("codex")
+	ag, _ := exec.LookPath("agy")
+	return preflight.Result{ClaudePath: cl, CodexPath: cx, AgyPath: ag}
+}
+
+func refreshAndPoll(cfg config.Config, store *usagepkg.Store, paths preflight.Result) func() {
+	if cfg.AdaptiveEnabled() {
+		store.RefreshAll(context.Background(), paths.ClaudePath, paths.CodexPath, paths.AgyPath, false)
+	}
+	return pollUsage(cfg, store, paths)
+}
+
+func pollUsage(cfg config.Config, store *usagepkg.Store, paths preflight.Result) func() {
+	if !cfg.AdaptiveEnabled() {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.Poll(ctx, paths.ClaudePath, paths.CodexPath, paths.AgyPath)
+	}()
+	return func() { cancel(); <-done }
 }
 
 func interactiveClaudeArgs(args []string) bool {
@@ -222,7 +277,8 @@ func runClaudeWithHandoff(claudePath string, cfg config.Config, commit commitcmd
 	marker := filepath.Join(dir, "rate-limit.json")
 	defer func() { _ = os.Remove(marker); _ = os.Remove(dir) }()
 	ctx, cancel := context.WithCancel(context.Background())
-	model := effectiveClaudeModel(cfg.Orchestrator.Model, args)
+	configured, _ := cfg.GatePremium("claude", cfg.Orchestrator)
+	model := effectiveClaudeModel(configured.Model, args)
 	limited := func(event launch.Handoff) bool {
 		return shouldHandoff(event, store.Read("claude"), model, time.Now())
 	}
@@ -239,7 +295,7 @@ func runClaudeWithHandoff(claudePath string, cfg config.Config, commit commitcmd
 			case <-ticker.C:
 				event, err := launch.ReadHandoff(marker)
 				if err == nil && limited(event) && !notified {
-					fmt.Fprintln(os.Stderr, "\nfuru: Claude の利用上限を検知しました。Claude を /exit で終了すると、会話を引き継いで Codex を自動起動します。")
+					fmt.Fprintln(os.Stderr, "\nfuru: Claude の利用上限を検知しました。Claude を /exit で終了すると、会話を引き継いで Codex または agy を自動起動します。")
 					notified = true
 				} else if os.IsNotExist(err) || (err == nil && !limited(event)) {
 					notified = false
@@ -265,14 +321,49 @@ func runClaudeWithHandoff(claudePath string, cfg config.Config, commit commitcmd
 	}
 	// StopFailure cannot exit Claude. Wait for the original process to exit
 	// normally before starting a second terminal UI or reading its transcript.
-	codexPath, err := exec.LookPath("codex")
+	paths := cliPaths()
+	paths.CodexAuthFailed = !preflight.CheckCodexLogin(paths.CodexPath, os.Stderr)
+	cx := store.Refresh(context.Background(), "codex", paths.CodexPath, false)
+	ag := store.Refresh(context.Background(), "agy", paths.AgyPath, false)
+	agyModel := cfg.OrchestratorAgy
+	if paths.AgyPath != "" && !ag.Unavailable {
+		agyModel, _ = launch.AgyCatalog(paths.AgyPath).Select(agyModel, true)
+	}
+	backend, reason := handoffBackend(paths, cx, ag, agyModel.Model, time.Now())
+	fmt.Fprintln(os.Stderr, "furu: handoff:", reason)
+	switch backend {
+	case "codex":
+		return resumeHandoff(paths.CodexPath, cfg, commit, event)
+	case "agy":
+		return resumeAgyHandoff(paths.AgyPath, cfg, commit, event)
+	default:
+		return 1, handoffError(event, fmt.Errorf("%s", reason))
+	}
+}
+
+func handoffBackend(paths preflight.Result, codex, agy usagepkg.Snapshot, agyModel string, now time.Time) (string, string) {
+	cx := usagepkg.Candidate{Snapshot: codex, Unavailable: paths.CodexPath == "" || paths.CodexAuthFailed}
+	// Prefer the official import whenever possible, even if agy has more
+	// headroom. Only fall back to a transcript-based continuation if needed.
+	if backend, _ := usagepkg.ChooseAlternative(cx, usagepkg.Candidate{Unavailable: true}, now); backend == "codex" {
+		return "codex", "Codex の公式移行 API を使用"
+	}
+	return usagepkg.ChooseAlternative(
+		cx,
+		usagepkg.Candidate{Snapshot: agy, Model: agyModel, Unavailable: paths.AgyPath == ""}, now)
+}
+
+func resumeAgyHandoff(agyPath string, cfg config.Config, commit commitcmd.Result, event launch.Handoff) (int, error) {
+	args, err := launch.AgyHandoffArgs(event)
 	if err != nil {
-		return 1, handoffError(event, fmt.Errorf("Codex not found: %w", err))
+		return 1, handoffError(event, err)
 	}
-	if _, _, blocked := store.Read("codex").Pressure("", time.Now()); blocked {
-		return 1, handoffError(event, fmt.Errorf("Codex の利用枠も上限に達しました"))
+	fmt.Fprintln(os.Stderr, "furu: agy で Claude の履歴を読み取り作業を継続します（公式移行ではありません）。")
+	code, err := launch.RunAgy(agyPath, cfg, commit, args, event.CWD)
+	if err != nil {
+		return code, handoffError(event, err)
 	}
-	return resumeHandoff(codexPath, cfg, commit, event)
+	return code, nil
 }
 
 func allowAutoHandoff(code int, runErr error, event launch.Handoff, stderr io.Writer) bool {
@@ -326,15 +417,74 @@ func effectiveClaudeModel(model string, args []string) string {
 	return model
 }
 
-func codexFallback(result preflight.Result, claude, codex usagepkg.Snapshot, model string, args []string, now time.Time) (reason string, codexArgs []string, err error) {
-	model = effectiveClaudeModel(model, args)
+func claudeUnavailableReason(result preflight.Result, claude usagepkg.Snapshot, model string, args []string, now time.Time) string {
 	if result.ClaudePath == "" {
-		reason = "Claude が見つかりません"
+		return "Claude が見つかりません"
 	} else if result.ClaudeAuthFailed {
-		reason = "Claude のログインが無効です"
-	} else if _, _, blocked := claude.Pressure(model, now); blocked {
-		reason = "Claude の利用枠が上限に達しました"
+		return "Claude のログインが無効です"
+	} else if _, _, blocked := claude.Pressure(effectiveClaudeModel(model, args), now); blocked {
+		return "Claude の利用枠が上限に達しました"
+	}
+	return ""
+}
+
+func orchestratorFallback(result preflight.Result, claude, codex, agy usagepkg.Snapshot, cfg config.Config, args []string, now time.Time) (backend, reason string, fallbackArgs []string, err error) {
+	configured, _ := cfg.GatePremium("claude", cfg.Orchestrator)
+	reason = claudeUnavailableReason(result, claude, configured.Model, args, now)
+	if reason == "" {
+		return "claude", "Claude は利用可能", nil, nil
+	}
+	var comparison string
+	if id := claudeResumeID(args); id != "" {
+		// A specific Claude session should use the official import whenever
+		// possible, rather than replacing it with a new agy conversation.
+		backend, comparison = handoffBackend(result, codex, agy, cfg.OrchestratorAgy.Model, now)
 	} else {
+		backend, comparison = usagepkg.ChooseAlternative(
+			usagepkg.Candidate{Snapshot: codex, Unavailable: result.CodexPath == "" || result.CodexAuthFailed},
+			usagepkg.Candidate{Snapshot: agy, Model: cfg.OrchestratorAgy.Model, Unavailable: result.AgyPath == ""}, now)
+	}
+	reason += "。" + comparison
+	switch backend {
+	case "":
+		return "", "", nil, fmt.Errorf("%s（furu status で確認できます）", reason)
+	case "codex":
+		_, fallbackArgs, err = codexFallback(result, claude, codex, configured.Model, args, now)
+		return backend, reason, fallbackArgs, err
+	case "agy":
+		// Translate only portable arguments; never pass Claude-specific flags
+		// or a Claude conversation ID to agy as its own resume ID.
+		switch {
+		case len(args) == 0:
+			return backend, reason, nil, nil
+		case claudeResumeID(args) != "":
+			return backend, reason, []string{"--from-claude", claudeResumeID(args)}, nil
+		case len(args) == 1 && !strings.HasPrefix(args[0], "-"):
+			return backend, reason, []string{"-i", args[0]}, nil
+		case len(args) == 2 && args[0] == "--":
+			return backend, reason, []string{"-i", args[1]}, nil
+		default:
+			return "", "", nil, fmt.Errorf("%s。Claude 専用の引数は引き継げません。furu agy で agy を起動してください", reason)
+		}
+	}
+	return "", "", nil, fmt.Errorf("unknown orchestrator backend %q", backend)
+}
+
+func claudeResumeID(args []string) string {
+	if len(args) == 2 && (args[0] == "--resume" || args[0] == "-r") && launch.SessionID(args[1]) {
+		return args[1]
+	}
+	if len(args) == 1 {
+		if id, ok := strings.CutPrefix(args[0], "--resume="); ok && launch.SessionID(id) {
+			return id
+		}
+	}
+	return ""
+}
+
+func codexFallback(result preflight.Result, claude, codex usagepkg.Snapshot, model string, args []string, now time.Time) (reason string, codexArgs []string, err error) {
+	reason = claudeUnavailableReason(result, claude, model, args, now)
+	if reason == "" {
 		return "", nil, nil
 	}
 	if result.CodexPath == "" {
@@ -349,10 +499,8 @@ func codexFallback(result preflight.Result, claude, codex usagepkg.Snapshot, mod
 	switch {
 	case len(args) == 0:
 		return reason, nil, nil
-	case len(args) == 2 && (args[0] == "--resume" || args[0] == "-r") && launch.SessionID(args[1]):
-		return reason, []string{"--from-claude", args[1]}, nil
-	case len(args) == 1 && strings.HasPrefix(args[0], "--resume=") && launch.SessionID(strings.TrimPrefix(args[0], "--resume=")):
-		return reason, []string{"--from-claude", strings.TrimPrefix(args[0], "--resume=")}, nil
+	case claudeResumeID(args) != "":
+		return reason, []string{"--from-claude", claudeResumeID(args)}, nil
 	case len(args) == 1 && !strings.HasPrefix(args[0], "-"):
 		return reason, []string{"--", args[0]}, nil
 	case len(args) == 2 && args[0] == "--":

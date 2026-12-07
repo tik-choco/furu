@@ -18,6 +18,9 @@ func (c Catalog) Efforts(backend, value string) ([]string, bool) {
 	if backend == "claude" {
 		return []string{"low", "medium", "high", "xhigh", "max"}, true
 	}
+	if backend != "codex" {
+		return nil, false
+	}
 	entry, ok := c.Find(value)
 	if IsFamily(value) {
 		entry, ok = c.Resolve(value)
@@ -59,15 +62,38 @@ type row struct {
 }
 
 func configuredModels(cfg config.Config) []row {
-	rows := []row{{"orchestrator", "claude", cfg.Orchestrator}}
+	rows := []row{{"orchestrator", "claude", cfg.Orchestrator}, {"orchestrator", "agy", cfg.OrchestratorAgy}}
 	for _, target := range config.TierNames() {
 		tier := cfg.Tiers[target]
-		rows = append(rows, row{target, "codex", tier.Codex}, row{target, "claude", tier.Claude})
+		rows = append(rows, row{target, "codex", tier.Codex}, row{target, "claude", tier.Claude}, row{target, "agy", tier.Agy})
 	}
 	return rows
 }
 
-func PrintTable(out io.Writer, cfg config.Config, catalog Catalog) {
+// PremiumLabel describes the selection policy without changing saved settings.
+func PremiumLabel(cfg config.Config, catalog Catalog, backend, value string) string {
+	model := config.Model{Model: value}
+	effective, note := cfg.GatePremium(backend, model)
+	if note == "" && backend == "codex" && IsFamily(value) {
+		if resolved, ok := catalog.Resolve(value); ok {
+			effective, note = cfg.GatePremium(backend, config.Model{Model: resolved.Slug})
+		}
+	}
+	if note == "" {
+		return ""
+	}
+	return " (premium: not allowed → " + effective.Model + ")"
+}
+
+func PrintPremiumWarnings(out io.Writer, cfg config.Config, catalog Catalog) {
+	for _, entry := range configuredModels(cfg) {
+		if label := PremiumLabel(cfg, catalog, entry.backend, entry.model.Model); label != "" {
+			fmt.Fprintf(out, "%s %s %s%s\n", entry.target, entry.backend, entry.model.Model, label)
+		}
+	}
+}
+
+func PrintTable(out io.Writer, cfg config.Config, catalog Catalog, agy ...AgyCatalog) {
 	table := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(table, "target\tbackend\tmodel\teffort")
 	lastTarget := ""
@@ -76,16 +102,34 @@ func PrintTable(out io.Writer, cfg config.Config, catalog Catalog) {
 		if target == lastTarget {
 			target = ""
 		}
-		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", target, entry.backend, catalog.Label(entry.backend, entry.model.Model), entry.model.Effort)
+		label, effort := catalog.Label(entry.backend, entry.model.Model), entry.model.Effort
+		label += PremiumLabel(cfg, catalog, entry.backend, entry.model.Model)
+		if entry.backend == "agy" {
+			if len(agy) > 0 {
+				label = agy[0].Label(entry.model.Model)
+			}
+			if _, pinned := SplitAgyModel(entry.model.Model); pinned != "" {
+				effort = pinned
+			}
+		}
+		fmt.Fprintf(table, "%s\t%s\t%s\t%s\n", target, entry.backend, label, effort)
 		lastTarget = entry.target
 	}
 	table.Flush()
 }
 
-func WarnEfforts(out io.Writer, cfg config.Config, catalog Catalog) {
+func WarnEfforts(out io.Writer, cfg config.Config, catalog Catalog, agy ...AgyCatalog) {
 	for _, entry := range configuredModels(cfg) {
 		value := entry.model.Model
-		if efforts, ok := catalog.Efforts(entry.backend, value); ok && !slices.Contains(efforts, entry.model.Effort) {
+		efforts, ok := catalog.Efforts(entry.backend, value)
+		if entry.backend == "agy" && len(agy) > 0 {
+			if _, pinned := SplitAgyModel(value); pinned != "" {
+				// The pinned variant's effort is authoritative.
+				continue
+			}
+			efforts, ok = agy[0].Efforts(value)
+		}
+		if ok && !slices.Contains(efforts, entry.model.Effort) {
 			supported := strings.Join(efforts, ", ")
 			if supported == "" {
 				supported = "none"

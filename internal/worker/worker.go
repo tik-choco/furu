@@ -42,14 +42,20 @@ type Runner struct {
 	command  func(context.Context, string, ...string) (*exec.Cmd, error)
 	usage    *usage.Store
 
-	codexCache   probeCache[loginProbe]
-	cachePath    string
-	catalogCache probeCache[catalogProbe]
+	codexCache      probeCache[loginProbe]
+	agyCache        probeCache[usage.Snapshot]
+	cachePath       string
+	catalogCache    probeCache[catalogProbe]
+	agyCatalogCache probeCache[agyCatalogProbe]
 }
 
 type loginProbe struct{ path, reason string }
 type catalogProbe struct {
 	catalog models.Catalog
+	err     error
+}
+type agyCatalogProbe struct {
+	catalog models.AgyCatalog
 	err     error
 }
 type probeEntry[T any] struct {
@@ -112,11 +118,17 @@ func (r *Runner) Run(ctx context.Context, request Request) Result {
 	ctx, cancel := context.WithTimeout(ctx, r.cfg.WorkerTimeout())
 	defer cancel()
 
-	tier := r.cfg.Tiers[request.Tier]
-	backend, model := "codex", tier.Codex
-	if request.Backend == "claude" {
-		backend, model = "claude", tier.Claude
+	auto := request.Backend == "" || request.Backend == "auto"
+	backend := request.Backend
+	if auto {
+		backend = "codex"
 	}
+	selected := make(map[string]config.Model)
+	notes := make(map[string]string)
+	for _, b := range []string{"claude", "codex", "agy"} {
+		selected[b], notes[b] = r.cfg.GatePremium(b, r.cfg.Model(request.Tier, b))
+	}
+	model := selected[backend]
 	cwd := request.CWD
 	if cwd == "" {
 		cwd = "."
@@ -128,40 +140,65 @@ func (r *Runner) Run(ctx context.Context, request Request) Result {
 	}
 
 	var path, fallback, family, routing string
-	var claudeUsage, codexUsage usage.Snapshot
-	auto := request.Backend == "" || request.Backend == "auto"
-	if err == nil && r.usage != nil {
-		claudePath, claudeErr := r.lookPath("claude")
-		if claudeErr != nil {
-			claudePath = ""
+	candidates := map[string]usage.Candidate{
+		"claude": {Model: selected["claude"].Model},
+		"codex":  {Model: selected["codex"].Model},
+		"agy":    {Model: selected["agy"].Model},
+	}
+	decide := func() (string, string) {
+		return usage.Decide(candidates["claude"], candidates["codex"], candidates["agy"], time.Now())
+	}
+	var agyPath string
+	if err == nil {
+		var agyErr error
+		agyPath, agyErr = r.lookPath("agy")
+		if agyErr != nil {
+			agyPath = ""
 		}
-		codexPath, codexErr := r.lookPath("codex")
-		if codexErr != nil {
-			codexPath = ""
+		ag := candidates["agy"]
+		ag.Unavailable = agyPath == ""
+		if r.usage != nil {
+			claudePath, claudeErr := r.lookPath("claude")
+			if claudeErr != nil {
+				claudePath = ""
+			}
+			codexPath, codexErr := r.lookPath("codex")
+			if codexErr != nil {
+				codexPath = ""
+			}
+			cl, cx, a := r.usage.RefreshAll(ctx, claudePath, codexPath, agyPath, false)
+			candidates["claude"] = usage.Candidate{Snapshot: cl, Model: selected["claude"].Model}
+			candidates["codex"] = usage.Candidate{Snapshot: cx, Model: selected["codex"].Model}
+			ag.Snapshot = a
+			if agyPath != "" && !a.Unavailable && (auto || backend == "agy") {
+				catalog, catalogErr := r.agyCatalog(ctx, agyPath)
+				if catalogErr == nil {
+					selected["agy"], notes["agy"] = catalog.Select(selected["agy"], false)
+					ag.Model = selected["agy"].Model
+				}
+			}
 		}
-		claudeUsage, codexUsage = r.usage.RefreshBoth(ctx, claudePath, codexPath, false)
+		candidates["agy"] = ag
 		if auto {
-			backend, routing = usage.Decide(claudeUsage, codexUsage, tier.Claude.Model, tier.Codex.Model, time.Now())
+			backend, routing = decide()
 			if backend == "" {
 				err = errors.New(routing)
 				backend = "none"
-			} else if backend == "claude" {
-				model = tier.Claude
-				fallback = routing
+			} else {
+				model = selected[backend]
 			}
-		} else {
-			snapshot := codexUsage
-			if backend == "claude" {
-				snapshot = claudeUsage
-			}
-			if _, _, blocked := snapshot.Pressure(model.Model, time.Now()); blocked {
-				err = fmt.Errorf("%s usage exhausted", backend)
-			}
+		} else if backend == "agy" && agyPath == "" {
+			err = errors.New("agy was not found on PATH")
+		} else if _, _, blocked := candidates[backend].Snapshot.Pressure(selected[backend].Model, time.Now()); blocked {
+			err = fmt.Errorf("%s usage exhausted", backend)
+		}
+		if !auto {
+			model = selected[backend]
 		}
 	}
 	var report string
 	var stderr tailBuffer
-	for retried := false; err == nil; retried = true {
+	for err == nil {
 		if backend == "codex" {
 			var reason string
 			path, reason, err = r.codex(ctx)
@@ -172,8 +209,43 @@ func (r *Runner) Run(ctx context.Context, request Request) Result {
 					family, model.Model = model.Model, slug
 				}
 			}
+			if err == nil && reason == "" {
+				var note string
+				model, note = r.cfg.GatePremium(backend, model)
+				if note != "" {
+					notes[backend] = note
+					family = model.Model
+					model.Model, reason, err = r.resolveCodex(ctx, path, family)
+				}
+			}
 			if err == nil && reason != "" {
 				err = errors.New(reason)
+			}
+		} else if backend == "agy" {
+			path = agyPath
+			if path == "" {
+				err = errors.New("agy was not found on PATH")
+			} else {
+				snap := candidates["agy"].Snapshot
+				if r.usage == nil && r.cfg.AdaptiveEnabled() {
+					snap, err = r.agyCache.get(ctx, func() (usage.Snapshot, time.Duration) {
+						return usage.ProbeAgy(context.Background(), agyPath, r.command), usage.RefreshInterval
+					})
+				}
+				if err == nil && snap.Unavailable {
+					err = errors.New(snap.Error)
+				}
+				if err == nil {
+					var catalog models.AgyCatalog
+					catalog, err = r.agyCatalog(ctx, path)
+					if err == nil {
+						original := r.cfg.Model(request.Tier, backend)
+						model, notes[backend] = catalog.Select(original, false)
+						if models.IsAgyFamily(original.Model) && model.Model != original.Model && notes[backend] == "" {
+							family = original.Model
+						}
+					}
+				}
 			}
 		} else {
 			path, err = r.lookPath("claude")
@@ -187,19 +259,23 @@ func (r *Runner) Run(ctx context.Context, request Request) Result {
 		}
 		// Never retry a task once the worker process has started: it may
 		// already have made changes even if it exits with an error.
-		if err == nil || started || !auto || retried || ctx.Err() != nil {
+		if err == nil || started || !auto || ctx.Err() != nil {
 			break
 		}
-		other, otherModel, snapshot := "claude", tier.Claude, claudeUsage
-		if backend == "claude" {
-			other, otherModel, snapshot = "codex", tier.Codex, codexUsage
-		}
-		if _, _, blocked := snapshot.Pressure(otherModel.Model, time.Now()); blocked {
-			err = fmt.Errorf("%w; %s usage exhausted", err, other)
+		failed := candidates[backend]
+		failed.Unavailable = true
+		candidates[backend] = failed
+		other, reason := decide()
+		if other == "" {
+			err = fmt.Errorf("%w; %s", err, reason)
 			break
 		}
-		fallback = err.Error()
-		backend, model, family = other, otherModel, ""
+		if fallback != "" {
+			fallback += "; "
+		}
+		fallback += err.Error()
+		backend, model, family = other, selected[other], ""
+		routing = reason
 		stderr = tailBuffer{}
 		err = nil
 	}
@@ -214,6 +290,9 @@ func (r *Runner) Run(ctx context.Context, request Request) Result {
 	}
 	header := fmt.Sprintf("[furu] backend=%s model=%s effort=%s elapsed=%s\n",
 		backend, label, model.Effort, time.Since(start).Round(time.Millisecond))
+	if note := notes[backend]; note != "" {
+		header += "model fallback: " + note + "\n"
+	}
 	if fallback != "" {
 		header += "fallback: " + fallback + "\n"
 	}
@@ -225,7 +304,13 @@ func (r *Runner) Run(ctx context.Context, request Request) Result {
 		if fallback != "" {
 			reason = fallback
 		}
-		r.usage.Record(usage.Event{At: start, Backend: backend, Tier: request.Tier, Model: model.Model, ElapsedMS: time.Since(start).Milliseconds(), Failed: failed, Fallback: fallback != "", Reason: reason})
+		if note := notes[backend]; note != "" {
+			if reason != "" {
+				reason += "; "
+			}
+			reason += note
+		}
+		r.usage.Record(usage.Event{At: start, Backend: backend, Tier: request.Tier, Model: model.Model, ElapsedMS: time.Since(start).Milliseconds(), Failed: failed, Fallback: fallback != "" || notes[backend] != "", Reason: reason})
 	}
 	return Result{Text: header + report, IsError: failed}
 }
@@ -281,6 +366,23 @@ func (r *Runner) resolveCodex(ctx context.Context, codexPath, family string) (sl
 	return "", reason, nil
 }
 
+func (r *Runner) agyCatalog(ctx context.Context, path string) (models.AgyCatalog, error) {
+	probe, err := r.agyCatalogCache.get(ctx, func() (agyCatalogProbe, time.Duration) {
+		cachePath := models.AgyCachePath(r.cachePath)
+		catalog, _ := models.ReadAgyCache(cachePath)
+		var err error
+		if !catalog.Fresh() {
+			catalog, err = models.RefreshAgy(cachePath, catalog, func() (models.AgyCatalog, error) {
+				return models.FetchAgy(path, r.command)
+			})
+		}
+		return agyCatalogProbe{catalog, err}, usage.RefreshInterval
+	})
+	// A failed refresh keeps the previous catalog; no cached or live
+	// catalog means selection simply uses the configured model.
+	return probe.catalog, err
+}
+
 func (r *Runner) codex(ctx context.Context) (path, reason string, err error) {
 	probe, err := r.codexCache.get(ctx, func() (loginProbe, time.Duration) {
 		p, reason := r.probeCodex()
@@ -311,6 +413,7 @@ func (r *Runner) run(ctx context.Context, backend, path string, model config.Mod
 	var args []string
 	var stdout bytes.Buffer
 	var outputPath string
+	var agyStream bool
 	if backend == "codex" {
 		file, err := os.CreateTemp("", "furu-codex-*.txt")
 		if err != nil {
@@ -322,7 +425,7 @@ func (r *Runner) run(ctx context.Context, backend, path string, model config.Mod
 			return "", false, err
 		}
 		args = codexArgs(model, request.Write, cwd, outputPath, request.Images, extraDirs)
-	} else {
+	} else if backend == "claude" {
 		args = claudeArgs(model, request.Write, extraDirs)
 	}
 	task := request.Task
@@ -330,6 +433,16 @@ func (r *Runner) run(ctx context.Context, backend, path string, model config.Mod
 		task += "\n\n## 添付画像\n- " + strings.Join(request.Images, "\n- ")
 		if backend == "claude" {
 			task += "\n各画像は Read ツールで開いて内容を確認すること。"
+		} else if backend == "agy" {
+			task += "\n各画像を開いて内容を確認すること。"
+		}
+	}
+	if backend == "agy" {
+		agyStream = agyStreamTask(task)
+		if agyStream {
+			args = append([]string{"--input-format", "stream-json", "--output-format", "stream-json"}, agyOptions(model, request.Write, extraDirs)...)
+		} else {
+			args = agyArgs(model, request.Write, task, extraDirs)
 		}
 	}
 	cmd, err := r.command(ctx, path, args...)
@@ -337,15 +450,28 @@ func (r *Runner) run(ctx context.Context, backend, path string, model config.Mod
 		return "", false, err
 	}
 	cmd.Dir = cwd
-	cmd.Stdin = strings.NewReader(task)
+	if backend != "agy" {
+		cmd.Stdin = strings.NewReader(task)
+	} else if agyStream {
+		cmd.Stdin = strings.NewReader(agyStreamInput(task))
+	}
 	cmd.Stderr = stderr
-	if backend == "claude" {
+	if backend != "codex" {
 		cmd.Stdout = &stdout
 	}
 	if err := cmd.Start(); err != nil {
 		return "", false, err
 	}
-	if err := cmd.Wait(); err != nil {
+	err = cmd.Wait()
+	if backend == "agy" {
+		if agyStream {
+			report, err := agyStreamResult(stdout.Bytes(), err)
+			return report, true, err
+		}
+		report, err := agyResult(stdout.Bytes(), err)
+		return report, true, err
+	}
+	if err != nil {
 		return "", true, err
 	}
 	if backend == "claude" {

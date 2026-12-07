@@ -57,7 +57,8 @@ type mcpServer struct {
 func Args(cfg config.Config, commit commitcmd.Result, executable string, userArgs []string, handoffMarker ...string) []string {
 	var args []string
 	if !hasFlag(userArgs, "--model") {
-		args = append(args, "--model", cfg.Orchestrator.Model)
+		model, _ := cfg.GatePremium("claude", cfg.Orchestrator)
+		args = append(args, "--model", model.Model)
 	}
 	if !hasFlag(userArgs, "--effort") {
 		args = append(args, "--effort", cfg.Orchestrator.Effort)
@@ -148,6 +149,11 @@ func Run(claudePath string, cfg config.Config, commit commitcmd.Result, userArgs
 	if cli.IsShim(claudePath) {
 		return 1, fmt.Errorf("interactive Claude requires claude.exe on PATH (found %s)", claudePath)
 	}
+	if !hasFlag(userArgs, "--model") {
+		if _, note := cfg.GatePremium("claude", cfg.Orchestrator); note != "" {
+			fmt.Fprintln(os.Stderr, "furu: warning:", note)
+		}
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return 1, err
@@ -166,6 +172,7 @@ func Run(claudePath string, cfg config.Config, commit commitcmd.Result, userArgs
 // CodexArgs configures the same furu MCP server and orchestration instructions
 // for this session only, without modifying the user's Codex config.toml.
 func CodexArgs(cfg config.Config, commit commitcmd.Result, executable string, userArgs []string) []string {
+	env, _ := json.Marshal(mcpEnvVars)
 	args := []string{
 		"-c", "developer_instructions=" + tomlQuoted(codexOrchestratorPrompt(commit)),
 		"-c", "mcp_servers.furu.command=" + tomlQuoted(executable),
@@ -174,10 +181,12 @@ func CodexArgs(cfg config.Config, commit commitcmd.Result, executable string, us
 		"-c", `mcp_servers.furu.supports_parallel_tool_calls=true`,
 		"-c", "mcp_servers.furu.tool_timeout_sec=" + strconv.FormatInt(int64(cfg.WorkerTimeout()/time.Second)+60, 10),
 		// The MCP process must be able to find workers and their local configs.
-		"-c", `mcp_servers.furu.env_vars=["PATH","HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","XDG_DATA_HOME","CODEX_HOME","CLAUDE_CONFIG_DIR","SystemRoot","ComSpec","TEMP","TMP"]`,
+		"-c", "mcp_servers.furu.env_vars=" + string(env),
 	}
 	return append(args, userArgs...)
 }
+
+var mcpEnvVars = []string{"PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "SystemRoot", "ComSpec", "TEMP", "TMP", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH", "GEMINI_API_KEY"}
 
 // TOML basic strings support Unicode escapes. Encode whitespace, quotes and
 // shell metacharacters so config overrides also survive Windows npm shims.

@@ -43,6 +43,62 @@ func TestCodexArgs(t *testing.T) {
 	}
 }
 
+func TestPremiumWorkerExecutionAndUsage(t *testing.T) {
+	for _, tc := range []struct{ backend, configured, blocked, allowed string }{
+		{"codex", "astra", "gpt-6.2-sol", "gpt-6.2-astra"},
+		{"codex", "GPT-6.2-ASTRA", "gpt-6.2-sol", "GPT-6.2-ASTRA"},
+		{"claude", "claude-FABLE-5-2", "opus", "claude-FABLE-5-2"},
+	} {
+		for _, allow := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/%s/%t", tc.backend, tc.configured, allow), func(t *testing.T) {
+				r := testRunner(t, "premium")
+				r.cfg.AllowPremiumModels = &allow
+				tier := r.cfg.Tiers["very_hard"]
+				model := config.Model{Model: tc.configured, Effort: "xhigh"}
+				if tc.backend == "codex" {
+					tier.Codex = model
+				} else {
+					tier.Claude = model
+				}
+				r.cfg.Tiers["very_hard"] = tier
+				root := t.TempDir()
+				r.usage = usage.New(filepath.Join(root, "config.json"))
+				for _, b := range []string{"codex", "claude"} {
+					if err := r.usage.Save(b, usage.Snapshot{ObservedAt: time.Now(), Windows: []usage.Window{{Used: 10}}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				want := tc.blocked
+				if allow {
+					want = tc.allowed
+				}
+				command := r.command
+				r.command = func(ctx context.Context, path string, args ...string) (*exec.Cmd, error) {
+					if args[0] == "exec" || args[0] == "-p" {
+						flag := "--model"
+						if path == "codex" {
+							flag = "-m"
+						}
+						if i := slices.Index(args, flag); i < 0 || args[i+1] != want {
+							t.Errorf("unexpected arguments: %q", args)
+						}
+					}
+					return command(ctx, path, args...)
+				}
+				got := r.Run(context.Background(), Request{Task: "test", Tier: "very_hard", Backend: tc.backend})
+				if got.IsError || !strings.Contains(got.Text, "model="+want) || !strings.Contains(got.Text, "effort=xhigh") || strings.Contains(got.Text, "premium: not allowed") == allow {
+					t.Fatal(got)
+				}
+				data, err := os.ReadFile(filepath.Join(root, "usage", "delegates.jsonl"))
+				var event usage.Event
+				if err != nil || json.Unmarshal(data, &event) != nil || event.Model != want || event.Fallback == allow {
+					t.Fatal(event, err, string(data))
+				}
+			})
+		}
+	}
+}
+
 func TestClaudeArgs(t *testing.T) {
 	model := config.Model{Model: "claude-opus-5-5", Effort: "medium"}
 	extraDirs := []string{`C:\other dir`, `D:\more images`}
@@ -346,6 +402,9 @@ func TestAdaptiveRoutingUnavailableBackend(t *testing.T) {
 				}
 			}
 			r.lookPath = func(name string) (string, error) {
+				if name == "agy" {
+					return "", exec.ErrNotFound
+				}
 				if name == tc.unavailable && tc.phase == "lookup" {
 					return "", exec.ErrNotFound
 				}
@@ -406,7 +465,12 @@ func testRunner(t *testing.T, mode string) *Runner {
 		t.Fatal(err)
 	}
 	r := New(config.Defaults(), filepath.Join(t.TempDir(), "models-cache.json"))
-	r.lookPath = func(name string) (string, error) { return name, nil }
+	r.lookPath = func(name string) (string, error) {
+		if name == "agy" {
+			return "", exec.ErrNotFound
+		}
+		return name, nil
+	}
 	r.command = func(ctx context.Context, path string, args ...string) (*exec.Cmd, error) {
 		testArgs := append([]string{"-test.run=^TestWorkerProcess$", "--", path}, args...)
 		cmd := exec.CommandContext(ctx, executable, testArgs...)
@@ -423,6 +487,50 @@ func TestWorkerProcess(t *testing.T) {
 		return
 	}
 	args := os.Args[separator+2:]
+	if os.Args[separator+1] == "agy" {
+		switch args[0] {
+		case "usage":
+			if mode == "agy-logged-out" {
+				fmt.Fprintln(os.Stderr, "You are not logged into Antigravity.")
+				os.Exit(1)
+			}
+			fmt.Fprintln(os.Stdout, `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","remaining_fraction":0.95}]}]}}}`)
+		case "models":
+			fmt.Fprintln(os.Stdout, "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)")
+		case "--input-format":
+			var message struct {
+				Event   string `json:"event"`
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			}
+			if err := json.NewDecoder(os.Stdin).Decode(&message); err != nil || message.Event != "user" {
+				os.Exit(2)
+			}
+			cwd, _ := os.Getwd()
+			fmt.Fprintln(os.Stdout, `{"event":"init"}`)
+			fmt.Fprintln(os.Stdout, `{"event":"step_update"}`)
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"event": "result", "result": map[string]string{"status": "SUCCESS", "response": cwd + "\n" + message.Message.Content}})
+		case "-p":
+			switch mode {
+			case "agy-error":
+				fmt.Fprintln(os.Stdout, `{"status":"ERROR","response":"","error":"invalid model selection"}`)
+				fmt.Fprint(os.Stderr, strings.Repeat("x", stderrLimit)+"tail")
+			case "agy-exit":
+				fmt.Fprintln(os.Stdout, `{"status":"ERROR","response":"","error":"invalid model selection"}`)
+				os.Exit(1)
+			case "worker-wait":
+				time.Sleep(10 * time.Second)
+				os.Exit(1)
+			default:
+				cwd, _ := os.Getwd()
+				_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"status": "SUCCESS", "response": cwd + "\n" + args[1]})
+			}
+		default:
+			os.Exit(2)
+		}
+		os.Exit(0)
+	}
 	if args[0] == "login" {
 		if mode == "logged-out" {
 			fmt.Fprintln(os.Stderr, "Not logged in")
@@ -435,7 +543,11 @@ func TestWorkerProcess(t *testing.T) {
 		if mode == "catalog-unavailable" {
 			os.Exit(1)
 		}
-		fmt.Fprintln(os.Stdout, `{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}`)
+		if mode == "premium" {
+			fmt.Fprintln(os.Stdout, `{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-6.2-astra","visibility":"list"}]}`)
+		} else {
+			fmt.Fprintln(os.Stdout, `{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}`)
+		}
 		os.Exit(0)
 	}
 	input, err := io.ReadAll(os.Stdin)

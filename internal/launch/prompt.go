@@ -16,8 +16,9 @@ const basePrompt = `# furu harness
     - normal: 通常の実装・修正
     - hard: 設計判断を含む実装、難しいデバッグ
     - very_hard: 非常に難しい問題のみ
-  - backend=auto を原則使う。furu が取得できる利用枠を考慮して Codex を優先し、必要に応じて Claude worker を選ぶ。Claude の利用枠は計画・統合・最終判断のため温存する。利用枠が不明でも不要な直接作業は避ける。
-  - task には worker が単独で完了できるよう、目的・対象ファイル・制約・完了条件・報告形式を書く。worker はこの会話を見られない。
+  - Astra / Fable はユーザーが allow_premium_models で明示的に許可した場合のみ worker に使用する。
+  - worker は codex / claude / agy の3バックエンド。backend=auto を原則使い、利用枠に応じた選択は furu に任せる。Claude の利用枠は計画・統合・最終判断のため温存する。利用枠が不明でも不要な直接作業は避ける。
+  - 作業は小さく分割する。task には worker が単独で完了できるよう、目的・対象ファイル・制約・完了条件・報告形式を必要最小限の入力で書く。長い入力は利用枠を早く消費する。worker はこの会話を見られない。
   - 書き込みが必要なら write=true。調査だけなら write=false。
   - 画像を worker に見せる・加工させる場合は、画像ファイルのパスを images に渡す（task 内にパスを書くだけでは worker は画像を見られない）。
   - パスなしで会話に貼られた画像はファイルとして存在せず、worker に渡せない。加工が必要ならユーザーにファイルの保存先パスを聞く。参考情報として使うだけなら、自分で画像を読み取って必要な内容を task に詳しく書く。
@@ -47,4 +48,12 @@ func codexOrchestratorPrompt(commit commitcmd.Result) string {
 		"あなたは Codex の司令塔。Codex worker と同じ利用枠を共有するため、必要な作業だけを適切な難易度で委譲し、計画・統合・最終判断に必要な枠を残す。Claude の利用枠が回復した場合は利用可能な worker として扱う。",
 		1)
 	return prompt
+}
+
+func agyOrchestratorPrompt(commit commitcmd.Result) string {
+	prompt := strings.ReplaceAll(orchestratorPrompt(commit), "mcp__furu__delegate", "furu MCP の delegate")
+	return strings.Replace(prompt,
+		"Claude の利用枠は計画・統合・最終判断のため温存する。",
+		"あなたは agy の司令塔。agy worker とモデルグループの利用枠を共有するため、計画・統合・最終判断に必要な枠を残す。",
+		1)
 }

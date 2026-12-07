@@ -56,7 +56,7 @@ func TestDecide(t *testing.T) {
 		cl, cx Snapshot
 		want   string
 	}{{snap(80), snap(20), "codex"}, {snap(10), snap(95), "claude"}, {snap(90), snap(95), "codex"}, {snap(10), snap(100), "claude"}, {snap(100), snap(100), ""}, {Snapshot{}, snap(95), "codex"}, {snap(50), Snapshot{}, "codex"}} {
-		got, _ := Decide(tc.cl, tc.cx, "opus", "sol", now)
+		got, _ := Decide(Candidate{Snapshot: tc.cl, Model: "opus"}, Candidate{Snapshot: tc.cx, Model: "sol"}, Candidate{Unavailable: true}, now)
 		if got != tc.want {
 			t.Errorf("got %s want %s for %+v %+v", got, tc.want, tc.cl, tc.cx)
 		}
@@ -65,6 +65,43 @@ func TestDecide(t *testing.T) {
 	expired.Windows[0].ResetsAt = now
 	if _, known, blocked := expired.Pressure("opus", now); known || blocked {
 		t.Fatal("expired window must be unknown")
+	}
+}
+
+func TestDecideThreeBackends(t *testing.T) {
+	now := time.Now()
+	candidate := func(p float64) Candidate {
+		return Candidate{Snapshot: Snapshot{ObservedAt: now, Windows: []Window{{Name: "5h", Used: p}}}}
+	}
+	for _, tc := range []struct {
+		name       string
+		cl, cx, ag Candidate
+		want       string
+	}{
+		{"Codex preference", candidate(0), candidate(25), candidate(15), "codex"},
+		{"tie goes to Codex", candidate(0), candidate(25), candidate(10), "codex"},
+		{"spill to agy", candidate(0), candidate(26), candidate(10), "agy"},
+		{"reserve Claude while agy has capacity", candidate(0), candidate(95), candidate(70), "agy"},
+		{"both near limit", candidate(60), candidate(90), candidate(95), "claude"},
+		{"Claude too pressured", candidate(61), candidate(97), candidate(95), "codex"},
+		{"only agy available", candidate(100), candidate(100), candidate(99), "agy"},
+		{"only Claude available", candidate(99), candidate(100), candidate(100), "claude"},
+		{"agy exhausted", candidate(90), candidate(95), candidate(100), "codex"},
+		{"all exhausted", candidate(100), candidate(100), candidate(100), ""},
+		{"agy unavailable", candidate(50), candidate(70), Candidate{Unavailable: true}, "codex"},
+		{"codex unavailable", candidate(50), Candidate{Unavailable: true}, candidate(20), "agy"},
+		{"unknown agy high Codex", candidate(0), candidate(99), Candidate{}, "agy"},
+		{"unknown agy threshold", candidate(0), candidate(85), Candidate{}, "agy"},
+		{"unknown agy below threshold", candidate(0), candidate(84.9), Candidate{}, "codex"},
+		{"unknown Codex", candidate(0), Candidate{}, candidate(0), "codex"},
+		{"blocked Codex, unknown agy", candidate(0), candidate(100), Candidate{}, "agy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reason := Decide(tc.cl, tc.cx, tc.ag, now)
+			if got != tc.want || reason == "" {
+				t.Fatalf("got %q (%s), want %q", got, reason, tc.want)
+			}
+		})
 	}
 }
 

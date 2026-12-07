@@ -9,7 +9,7 @@ import (
 )
 
 func TestCommandKeepsProfileAcrossWorkingDirectories(t *testing.T) {
-	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "GOOGLE_APPLICATION_CREDENTIALS"} {
 		t.Setenv(key, "relative-profile")
 	}
 	executable, err := os.Executable()
@@ -25,7 +25,7 @@ func TestCommandKeepsProfileAcrossWorkingDirectories(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "GOOGLE_APPLICATION_CREDENTIALS"} {
 		if !slices.Contains(cmd.Environ(), key+"="+abs) {
 			t.Errorf("child's %s did not retain the profile used by the usage probe", key)
 		}

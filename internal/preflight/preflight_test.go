@@ -85,7 +85,12 @@ func TestPreflightUpdatesAndChecksAuth(t *testing.T) {
 	var codexUpdated atomic.Bool
 	var logs bytes.Buffer
 	c := checker{
-		lookPath: func(name string) (string, error) { return name, nil },
+		lookPath: func(name string) (string, error) {
+			if name == "agy" {
+				return "", errors.New("not installed")
+			}
+			return name, nil
+		},
 		run: func(_ context.Context, path string, args []string, stdout, _ io.Writer) error {
 			switch path + " " + strings.Join(args, " ") {
 			case "claude --version":
@@ -179,6 +184,63 @@ func TestLoginOnlyDoesNotCheckVersions(t *testing.T) {
 	result := c.check(Options{Login: true})
 	if !result.ClaudeAuthFailed || !result.CodexAuthFailed || !strings.Contains(logs.String(), "codex login") {
 		t.Fatalf("result = %+v, logs = %s", result, &logs)
+	}
+}
+
+func TestAgyVersionCheckAndUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		name, installed, latest     string
+		update, offline, wantUpdate bool
+	}{
+		{"latest", "1.5.25", "1.5.25", true, false, false},
+		{"newer", "1.5.26", "1.5.25", true, false, false},
+		{"doctor only", "1.5.24", "1.5.25", false, false, false},
+		{"old", "1.5.24", "1.5.25", true, false, true},
+		{"offline", "1.5.24", "", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			updated := false
+			c := checker{
+				lookPath: func(name string) (string, error) {
+					if name != "agy" {
+						t.Fatal(name)
+					}
+					return name, nil
+				},
+				agyLatest: func(context.Context) (string, error) {
+					if tc.offline {
+						return "", errors.New("offline")
+					}
+					return tc.latest, nil
+				},
+				run: func(_ context.Context, path string, args []string, stdout, _ io.Writer) error {
+					if path != "agy" {
+						t.Fatal(path)
+					}
+					switch strings.Join(args, " ") {
+					case "--version":
+						version := tc.installed
+						if updated {
+							version = tc.latest
+						}
+						fmt.Fprintln(stdout, version)
+					case "update":
+						updated = true
+					default:
+						t.Fatalf("unexpected command: %v", args)
+					}
+					return nil
+				},
+				stdout: io.Discard, stderr: &logs,
+			}
+			if path := c.checkAgy(Options{Versions: true, Update: tc.update}); path != "agy" || updated != tc.wantUpdate {
+				t.Fatalf("path=%s updated=%v logs=%s", path, updated, &logs)
+			}
+			if tc.offline && !strings.Contains(logs.String(), "最新版不明（更新をスキップ）") {
+				t.Fatal(logs.String())
+			}
+		})
 	}
 }
 

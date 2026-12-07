@@ -33,9 +33,11 @@ func ParseBackend(target, name string) (string, error) {
 		return "claude", nil
 	case "codex", "cx":
 		if target == "orchestrator" {
-			return "", errors.New("orchestrator only supports claude")
+			return "", errors.New("orchestrator only supports claude and agy")
 		}
 		return "codex", nil
+	case "agy", "ag":
+		return "agy", nil
 	default:
 		return "", fmt.Errorf("unknown model backend %q", name)
 	}
@@ -65,7 +67,7 @@ func SetModel(path, target, backend string, change Model) (Config, error) {
 	}
 	return editFile(path, func(doc object) error {
 		if target == "orchestrator" {
-			return doc.edit(doc.field(target), set)
+			return doc.edit(doc.field(orchestratorField(backend)), set)
 		}
 		return doc.edit(doc.field("tiers"), func(tiers object) error {
 			return tiers.edit(target, func(tier object) error {
@@ -87,6 +89,7 @@ func ResetModels(path, target string) (Config, error) {
 	return editFile(path, func(doc object) error {
 		if target == "" || target == "orchestrator" {
 			doc.deleteField("orchestrator")
+			doc.deleteField("orchestrator_agy")
 		}
 		if target != "orchestrator" {
 			return doc.edit(doc.field("tiers"), func(tiers object) error {
@@ -102,6 +105,39 @@ func ResetModels(path, target string) (Config, error) {
 		}
 		return nil
 	})
+}
+
+// ResetModel removes just one backend's overrides, preserving sibling models.
+func ResetModel(path, target, backend string) (Config, error) {
+	target, err := ParseTarget(target)
+	if err != nil {
+		return Config{}, err
+	}
+	backend, err = ParseBackend(target, backend)
+	if err != nil {
+		return Config{}, err
+	}
+	if target == "orchestrator" {
+		return editFile(path, func(doc object) error {
+			doc.deleteField(orchestratorField(backend))
+			return nil
+		})
+	}
+	return editFile(path, func(doc object) error {
+		return doc.edit(doc.field("tiers"), func(tiers object) error {
+			return tiers.edit(target, func(tier object) error {
+				tier.deleteField(backend)
+				return nil
+			})
+		})
+	})
+}
+
+func orchestratorField(backend string) string {
+	if backend == "agy" {
+		return "orchestrator_agy"
+	}
+	return "orchestrator"
 }
 
 type object map[string]json.RawMessage

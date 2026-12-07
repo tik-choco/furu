@@ -13,6 +13,28 @@ import (
 
 const guruPromptHint = "commit のみは --no-push、ステージ済みの変更だけなら -s を付ける。"
 
+func TestPremiumOrchestratorArgs(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Orchestrator = config.Model{Model: "claude-FABLE-5-2", Effort: "xhigh"}
+	for _, allow := range []bool{false, true} {
+		cfg.AllowPremiumModels = &allow
+		want := "opus"
+		if allow {
+			want = cfg.Orchestrator.Model
+		}
+		args := Args(cfg, commitcmd.Result{}, "furu", nil)
+		if !slices.Equal(args[:4], []string{"--model", want, "--effort", "xhigh"}) {
+			t.Fatal(args[:4])
+		}
+		for _, user := range [][]string{{"--model", "fable"}, {"--model=fable"}} {
+			args := Args(cfg, commitcmd.Result{}, "furu", user)
+			if args[0] != "--effort" || !slices.Equal(args[len(args)-len(user):], user) {
+				t.Fatal(args)
+			}
+		}
+	}
+}
+
 func TestArgs(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.WorkerTimeoutMinutes = 12

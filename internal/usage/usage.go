@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -37,6 +38,7 @@ type Snapshot struct {
 	Source          string     `json:"source"`
 	Windows         []Window   `json:"windows,omitempty"`
 	OrdinaryAllowed *bool      `json:"ordinary_allowed,omitempty"`
+	Unavailable     bool       `json:"unavailable,omitempty"`
 	Error           string     `json:"error,omitempty"`
 }
 
@@ -56,7 +58,11 @@ func (s Snapshot) Pressure(model string, now time.Time) (used float64, known, bl
 		if !s.windowFresh(w, now) || w.Used < 0 || w.Used > 100 {
 			continue
 		}
-		if w.Model != "" && !strings.Contains(strings.ToLower(model), strings.ToLower(w.Model)) && !strings.HasSuffix(strings.ToLower(w.Model), "-"+strings.ToLower(model)) {
+		if w.Model == agyGeminiGroup || w.Model == agyThirdPartyGroup {
+			if agyGroup(model) != w.Model {
+				continue
+			}
+		} else if w.Model != "" && !strings.Contains(strings.ToLower(model), strings.ToLower(w.Model)) && !strings.HasSuffix(strings.ToLower(w.Model), "-"+strings.ToLower(model)) {
 			continue
 		}
 		known = true
@@ -74,9 +80,9 @@ func (s Snapshot) Pressure(model string, now time.Time) (used float64, known, bl
 }
 
 type Store struct {
-	dir               string
-	command           func(context.Context, string, ...string) (*exec.Cmd, error)
-	claudeMu, codexMu sync.Mutex
+	dir                      string
+	command                  func(context.Context, string, ...string) (*exec.Cmd, error)
+	claudeMu, codexMu, agyMu sync.Mutex
 }
 
 func New(configPath string) *Store {
@@ -84,6 +90,9 @@ func New(configPath string) *Store {
 }
 
 func (s *Store) path(backend string) string {
+	if backend == "agy" || backend == "agy-statusline" {
+		return filepath.Join(s.dir, backend+"-"+cli.AgyProfileKey()+".json")
+	}
 	key := "CODEX_HOME"
 	if backend == "claude" || backend == "claude-statusline" {
 		key = "CLAUDE_CONFIG_DIR"
@@ -97,13 +106,14 @@ func (s *Store) path(backend string) string {
 
 func (s *Store) Read(backend string) Snapshot {
 	probe := s.read(backend)
-	if backend != "claude" {
+	if backend != "claude" && backend != "agy" {
 		return probe
 	}
-	line := s.read("claude-statusline")
-	if !line.ObservedAt.IsZero() && (probe.Error != "" || line.ObservedAt.After(probe.ObservedAt)) && line.Error == "" && time.Since(line.ObservedAt) < MaxAge {
-		// A status-line payload can omit one of the shared windows. Keep only
-		// missing observations from a still-recent /usage response.
+	line := s.read(backend + "-statusline")
+	preferLine := line.ObservedAt.After(probe.ObservedAt) || (probe.Error != "" && (backend == "claude" || !probe.Unavailable))
+	if !line.ObservedAt.IsZero() && preferLine && line.Error == "" && time.Since(line.ObservedAt) < MaxAge {
+		// A status-line payload can omit windows. Keep only missing
+		// observations from a still-recent usage response.
 		if probe.Error == "" && time.Since(probe.ObservedAt) < MaxAge {
 			for _, w := range probe.Windows {
 				match := false
@@ -146,6 +156,8 @@ func (s *Store) Refresh(ctx context.Context, backend, path string, force bool) S
 	mu := &s.codexMu
 	if backend == "claude" {
 		mu = &s.claudeMu
+	} else if backend == "agy" {
+		mu = &s.agyMu
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -179,7 +191,9 @@ func (s *Store) Refresh(ctx context.Context, backend, path string, force bool) S
 	}
 	var snap Snapshot
 	var err error
-	if path == "" {
+	if backend == "agy" {
+		snap, err = fetchAgy(ctx, path, s.command)
+	} else if path == "" {
 		err = fmt.Errorf("CLI not found on PATH")
 	} else if backend == "claude" {
 		snap, err = fetchClaude(ctx, path, s.command)
@@ -201,7 +215,7 @@ func (s *Store) Refresh(ctx context.Context, backend, path string, force bool) S
 			snap = current
 			snap.LastAttemptAt = &attempted
 		} else {
-			snap = Snapshot{ObservedAt: attempted, Source: "probe", Error: err.Error()}
+			snap = Snapshot{ObservedAt: attempted, Source: "probe", Error: err.Error(), Unavailable: errors.Is(err, errAgyUnavailable)}
 		}
 	}
 	if saveErr := s.Save(backend, snap); saveErr != nil {
@@ -222,9 +236,20 @@ func (s *Store) RefreshBoth(ctx context.Context, claude, codex string, force boo
 	return
 }
 
+// RefreshAll queries all three providers concurrently.
+func (s *Store) RefreshAll(ctx context.Context, claude, codex, agy string, force bool) (cl, cx, ag Snapshot) {
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() { defer wg.Done(); cl = s.Refresh(ctx, "claude", claude, force) }()
+	go func() { defer wg.Done(); cx = s.Refresh(ctx, "codex", codex, force) }()
+	go func() { defer wg.Done(); ag = s.Refresh(ctx, "agy", agy, force) }()
+	wg.Wait()
+	return
+}
+
 // Poll only while the parent furu session is active. Cancellation stops any
 // in-flight CLI query; a fresh status line avoids redundant Claude queries.
-func (s *Store) Poll(ctx context.Context, claude, codex string) {
+func (s *Store) Poll(ctx context.Context, claude, codex, agy string) {
 	ticker := time.NewTicker(RefreshInterval)
 	defer ticker.Stop()
 	for {
@@ -232,34 +257,114 @@ func (s *Store) Poll(ctx context.Context, claude, codex string) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.RefreshBoth(ctx, claude, codex, false)
+			s.RefreshAll(ctx, claude, codex, agy, false)
 		}
 	}
 }
 
-// Decide preserves Claude capacity for the interactive coordinator. An unknown
-// observation never causes a strategic switch away from the Codex default.
-func Decide(claude, codex Snapshot, claudeModel, codexModel string, now time.Time) (backend, reason string) {
-	cl, ck, cb := claude.Pressure(claudeModel, now)
-	x, xk, xb := codex.Pressure(codexModel, now)
-	if cb && xb {
-		return "", "both worker backends report exhausted usage"
+// Candidate's Unavailable flag is independent of usage freshness (e.g. a
+// missing CLI or a failed start). Unknown quota does not mean exhausted.
+type Candidate struct {
+	Snapshot    Snapshot
+	Model       string
+	Unavailable bool
+}
+
+type candidateState struct {
+	used            float64
+	known, eligible bool
+	exclusion       string
+}
+
+func evaluate(name string, c Candidate, now time.Time) candidateState {
+	used, known, blocked := c.Snapshot.Pressure(c.Model, now)
+	s := candidateState{used: used, known: known, eligible: true}
+	if c.Unavailable || (c.Snapshot.Unavailable && now.Sub(c.Snapshot.ObservedAt) <= MaxAge) {
+		s.eligible, s.exclusion = false, name+" unavailable"
+	} else if blocked {
+		s.eligible, s.exclusion = false, name+" usage exhausted"
 	}
-	if xb {
-		return "claude", "Codex usage exhausted"
+	return s
+}
+
+// ChooseAlternative balances the two non-Claude providers for orchestration.
+func ChooseAlternative(codex, agy Candidate, now time.Time) (backend, reason string) {
+	cx, ag := evaluate("codex", codex, now), evaluate("agy", agy, now)
+	return balance(cx, ag)
+}
+
+func balance(cx, ag candidateState) (string, string) {
+	switch {
+	case !cx.eligible && !ag.eligible:
+		return "", cx.exclusion + "; " + ag.exclusion
+	case !cx.eligible:
+		return "agy", cx.exclusion + "; agy eligible"
+	case !ag.eligible:
+		return "codex", ag.exclusion + "; Codex eligible"
+	case cx.known && cx.used >= 85 && !ag.known:
+		return "agy", fmt.Sprintf("Codex %.1f%% used; try available agy with unknown usage", cx.used)
+	case !cx.known || !ag.known:
+		return "codex", "usage unknown; default to Codex"
 	}
-	if !cb && ck && xk && x >= 90 && cl <= 60 && x-cl >= 25 {
-		return "claude", "Codex near its limit; Claude has spare capacity"
+	const agyPenalty = 15.0
+	comparison := fmt.Sprintf("Codex score %.1f (%.1f%% used), agy score %.1f (%.1f%% used + %.0f preference penalty)", cx.used, cx.used, ag.used+agyPenalty, ag.used, agyPenalty)
+	if ag.used+agyPenalty < cx.used {
+		return "agy", comparison
 	}
-	return "codex", "reserve Claude for orchestration"
+	return "codex", comparison
+}
+
+// Decide preserves Claude for the coordinator, and compares Codex and agy
+// using their maximum applicable pressure, with a 15pt preference for Codex.
+// A 5h bottleneck already contributes fully through the maximum.
+func Decide(claude, codex, agy Candidate, now time.Time) (backend, reason string) {
+	cl, cx, ag := evaluate("claude", claude, now), evaluate("codex", codex, now), evaluate("agy", agy, now)
+	var excluded []string
+	for _, c := range []candidateState{cx, ag, cl} {
+		if !c.eligible {
+			excluded = append(excluded, c.exclusion)
+		}
+	}
+	withExclusions := func(s string) string {
+		if len(excluded) != 0 {
+			s += "; " + strings.Join(excluded, ", ")
+		}
+		return s
+	}
+	if !cx.eligible && !ag.eligible {
+		if cl.eligible {
+			return "claude", withExclusions("only Claude remains eligible")
+		}
+		return "", withExclusions("no eligible worker backend")
+	}
+	// Only spend Claude when EVERY eligible alternative is near its limit
+	// and Claude has sufficient headroom compared with each.
+	if cl.eligible && cl.known && cl.used <= 60 {
+		spare := func(c candidateState) bool {
+			return !c.eligible || (c.known && c.used >= 90 && c.used-cl.used >= 25)
+		}
+		if spare(cx) && spare(ag) {
+			return "claude", withExclusions(fmt.Sprintf("other eligible workers near their limits; Claude has spare capacity (%.1f%% used)", cl.used))
+		}
+	}
+	if !cx.eligible || !ag.eligible {
+		if !cx.eligible {
+			return "agy", withExclusions("reserve Claude for orchestration")
+		}
+		return "codex", withExclusions("reserve Claude for orchestration")
+	}
+	backend, reason = balance(cx, ag)
+	return backend, withExclusions(reason + "; reserve Claude for orchestration")
 }
 
 func (s *Store) Summary(now time.Time) string {
 	var lines []string
-	for _, backend := range []string{"claude", "codex"} {
+	for _, backend := range []string{"claude", "codex", "agy"} {
 		snap := s.Read(backend)
 		var parts []string
-		if snap.Error != "" {
+		if snap.Unavailable && now.Sub(snap.ObservedAt) <= MaxAge {
+			parts = append(parts, "unavailable ("+snap.Error+")")
+		} else if snap.Error != "" {
 			parts = append(parts, "unknown ("+snap.Error+")")
 		} else if snap.ObservedAt.IsZero() || now.Sub(snap.ObservedAt) > MaxAge {
 			parts = append(parts, "unknown/stale")
@@ -287,11 +392,18 @@ func (s *Store) Summary(now time.Time) string {
 }
 
 func (s *Store) Guidance(now time.Time) string {
-	strategy := "切り出せる調査・実装・テストは mcp__furu__delegate を backend=auto で早めに委譲する。Claude の利用枠は計画・レビュー・統合のため温存し、worker の選択は furu に任せる。"
+	strategy := "切り出せる調査・実装・テストは mcp__furu__delegate を backend=auto で早めに委譲する。Claude の利用枠は計画・レビュー・統合のため温存し、Codex・agy・Claude worker の選択は利用枠に応じて furu に任せる。"
 	if used, known, _ := s.Read("claude").Pressure("", now); known && used >= 70 {
 		strategy = "Claude の利用枠が少ないため、直接調査・実装・テストを特に抑える。" + strategy
 	}
 	return "furu 利用枠（使用率。unknown は不明）:\n" + s.Summary(now) + "\n" + strategy
+}
+
+// AgyGuidance is cache-only, suitable for hooks that run before every model
+// invocation. Avoid suggesting that agy has an independent orchestrator quota.
+func (s *Store) AgyGuidance(now time.Time) string {
+	return "furu 利用枠（使用率。unknown は不明）:\n" + s.Summary(now) +
+		"\n切り出せる調査・実装・テストは furu MCP の delegate を backend=auto で委譲する。agy 司令塔と同じモデルグループの worker は利用枠を共有する。作業を小さく分け、必要最小限の入力で委譲し、計画・レビュー・統合の利用枠を残す。"
 }
 
 type Event struct {
@@ -325,7 +437,7 @@ func (s *Store) PrintStats(out io.Writer) {
 	f, err := os.Open(filepath.Join(s.dir, "delegates.jsonl"))
 	if err != nil {
 		if os.IsNotExist(err) {
-			fmt.Fprintln(out, "delegate attempts: codex=0 claude=0 unavailable=0 failures=0 fallbacks=0")
+			fmt.Fprintln(out, "delegate attempts: codex=0 claude=0 agy=0 unavailable=0 failures=0 fallbacks=0")
 		}
 		return
 	}
@@ -346,5 +458,5 @@ func (s *Store) PrintStats(out io.Writer) {
 			fallbacks++
 		}
 	}
-	fmt.Fprintf(out, "delegate attempts: codex=%d claude=%d unavailable=%d failures=%d fallbacks=%d\n", counts["codex"], counts["claude"], counts["none"], failures, fallbacks)
+	fmt.Fprintf(out, "delegate attempts: codex=%d claude=%d agy=%d unavailable=%d failures=%d fallbacks=%d\n", counts["codex"], counts["claude"], counts["agy"], counts["none"], failures, fallbacks)
 }

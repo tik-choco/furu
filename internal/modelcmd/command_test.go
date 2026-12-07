@@ -82,6 +82,38 @@ func TestTargetAliases(t *testing.T) {
 	}
 }
 
+func TestPremiumSettingsDisplay(t *testing.T) {
+	e, out, warnings := testEditor(t)
+	for _, args := range [][]string{{"set", "vh", "cx", "GPT-6.2-ASTRA"}, {"set", "o", "cl", "claude-fable-5-2"}} {
+		if err := e.run(args, false, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e.cfg.Orchestrator.Model != "claude-fable-5-2" || e.cfg.Tiers["very_hard"].Codex.Model != "GPT-6.2-ASTRA" {
+		t.Fatal(e.cfg)
+	}
+	for _, label := range []string{"premium: not allowed → sol", "premium: not allowed → opus"} {
+		if !strings.Contains(out.String(), label) {
+			t.Fatal(out.String())
+		}
+	}
+	if !strings.Contains(warnings.String(), `"allow_premium_models": true`) {
+		t.Fatal(warnings.String())
+	}
+	out.Reset()
+	models.PrintPremiumWarnings(out, e.cfg, e.catalog)
+	if !strings.Contains(out.String(), "premium: not allowed → sol") || !strings.Contains(out.String(), "premium: not allowed → opus") {
+		t.Fatal(out.String())
+	}
+	on := true
+	e.cfg.AllowPremiumModels = &on
+	out.Reset()
+	models.PrintPremiumWarnings(out, e.cfg, e.catalog)
+	if out.Len() != 0 {
+		t.Fatal(out.String())
+	}
+}
+
 func TestScriptedInteractiveEdit(t *testing.T) {
 	e, out, _ := testEditor(t)
 	// Hard, Codex, first choice (sol family), keep existing effort. Then
@@ -140,6 +172,64 @@ func TestCatalogValidation(t *testing.T) {
 	}
 	if !strings.Contains(warnings.String(), "could not verify model") {
 		t.Fatalf("missing offline pin warning: %s", warnings)
+	}
+}
+
+func TestAgyModelCommands(t *testing.T) {
+	e, out, _ := testEditor(t)
+	e.fetchAgy = func() (models.AgyCatalog, error) {
+		return models.AgyCatalog{IDs: []string{"gemini-4-neon-high", "gemini-4-neon-xhigh", "gemini-4-hydrogen-medium"}}, nil
+	}
+	run := func(args ...string) {
+		t.Helper()
+		if err := e.run(args, false, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("set", "n", "ag", "gemini-neon", "xhigh")
+	run("set", "n", "cx", "--effort", "medium")
+	run("set", "h", "agy", "gemini-4-neon-high")
+	if model := e.cfg.Model("hard", "agy"); model.Model != "gemini-4-neon-high" || model.Effort != "high" {
+		t.Fatal(model)
+	}
+	run("set", "h", "agy", "--effort", "xhigh")
+	if model := e.cfg.Model("hard", "agy"); model.Model != "gemini-4-neon" || model.Effort != "xhigh" {
+		t.Fatal(model)
+	}
+	for _, args := range [][]string{
+		{"set", "h", "agy", "gemini-4-neon-high", "low"},
+	} {
+		if err := e.run(args, false, nil); err == nil {
+			t.Fatal("accepted", args)
+		}
+	}
+	run("set", "o", "ag", "gemini-pro-orchestrator-neon")
+	run("set", "o", "cl", "opus", "max")
+	if e.cfg.Model("orchestrator", "agy").Model != "gemini-pro-orchestrator-neon" {
+		t.Fatal("agy orchestrator model was not set")
+	}
+	run("reset", "o", "ag")
+	if e.cfg.OrchestratorAgy != config.Defaults().OrchestratorAgy || e.cfg.Orchestrator.Effort != "max" {
+		t.Fatal("orchestrator backend reset did not preserve sibling")
+	}
+	run("reset", "o")
+	run("reset", "n", "ag")
+	assertConfig(t, e.path, `{"tiers":{"normal":{"codex":{"effort":"medium"}},"hard":{"agy":{"model":"gemini-4-neon","effort":"xhigh"}}}}`)
+	if e.cfg.Model("normal", "agy") != config.Defaults().Model("normal", "agy") {
+		t.Fatal("agy defaults not restored")
+	}
+	out.Reset()
+	run("list")
+	if !strings.Contains(out.String(), "agy families:") || !strings.Contains(out.String(), "gemini-4-neon-xhigh") {
+		t.Fatal(out.String())
+	}
+	out.Reset()
+	// Normal, agy, first family (Hydrogen), first available effort.
+	if err := e.run(nil, true, strings.NewReader("3\n3\n1\n1\n\n")); err != nil {
+		t.Fatal(err)
+	}
+	if model := e.cfg.Model("normal", "agy"); model.Model != "gemini-hydrogen" || model.Effort != "medium" {
+		t.Fatal(model)
 	}
 }
 

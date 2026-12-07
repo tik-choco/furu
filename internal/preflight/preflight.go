@@ -31,28 +31,34 @@ type Result struct {
 	ClaudeAuthFailed bool
 	CodexPath        string
 	CodexAuthFailed  bool
+	AgyPath          string
 }
 
 type checker struct {
-	lookPath func(string) (string, error)
-	run      func(context.Context, string, []string, io.Writer, io.Writer) error
-	stdout   io.Writer
-	stderr   io.Writer
-	mu       sync.Mutex
+	lookPath  func(string) (string, error)
+	run       func(context.Context, string, []string, io.Writer, io.Writer) error
+	stdout    io.Writer
+	stderr    io.Writer
+	mu        sync.Mutex
+	agyLatest func(context.Context) (string, error)
 }
 
 func Check(options Options, stdout, stderr io.Writer) Result {
-	c := checker{lookPath: exec.LookPath, run: runCommand, stdout: stdout, stderr: stderr}
+	c := checker{lookPath: exec.LookPath, run: runCommand, stdout: stdout, stderr: stderr, agyLatest: latestAgy}
 	return c.check(options)
 }
 
 func (c *checker) check(options Options) Result {
 	var result Result
 	var wg sync.WaitGroup
-	wg.Add(1)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		result.ClaudePath, result.ClaudeAuthFailed = c.checkCLI("claude", "@anthropic-ai/claude-code", options)
+	}()
+	go func() {
+		defer wg.Done()
+		result.AgyPath = c.checkAgy(options)
 	}()
 	result.CodexPath, result.CodexAuthFailed = c.checkCLI("codex", "@openai/codex", options)
 	wg.Wait()
@@ -64,7 +70,7 @@ func (c *checker) checkCLI(name, npmPackage string, options Options) (path strin
 	if err != nil {
 		suffix := ""
 		if name == "codex" {
-			suffix = "（GPT worker は Claude にフォールバックします）"
+			suffix = "（auto は利用可能な他の worker にフォールバックします）"
 		}
 		c.log("%s: PATH に見つかりません%s", name, suffix)
 		return "", false
@@ -97,11 +103,15 @@ func (c *checker) checkVersion(name, path, npmPackage string, update bool) {
 		c.log("%s %s: 最新版を確認できません: %v", name, installed, err)
 		return
 	}
+	c.updateIfOld(name, path, installed, latest, "npm", update)
+}
+
+func (c *checker) updateIfOld(name, path, installed, latest, source string, update bool) {
 	switch comparison := cli.CompareVersions(installed, latest); {
 	case comparison == 0:
 		c.log("%s %s (最新)", name, installed)
 	case comparison > 0 || !update:
-		c.log("%s %s (npm 最新版: %s)", name, installed, latest)
+		c.log("%s %s (%s 最新版: %s)", name, installed, source, latest)
 	default:
 		c.log("%s %s → %s に更新します...", name, installed, latest)
 		if err := c.execute(updateTimeout, path, []string{"update"}, c.stdout, c.stderr); err != nil {
@@ -113,7 +123,7 @@ func (c *checker) checkVersion(name, path, npmPackage string, update bool) {
 		case err != nil:
 			c.log("%s: 更新後のバージョンを取得できません: %v", name, err)
 		case cli.CompareVersions(current, installed) <= 0:
-			c.log("%s %s: 更新後もバージョンが変わっていません (npm 最新版: %s)", name, current, latest)
+			c.log("%s %s: 更新後もバージョンが変わっていません (%s 最新版: %s)", name, current, source, latest)
 		default:
 			c.log("%s %s に更新しました", name, current)
 		}
@@ -155,11 +165,17 @@ func (c *checker) checkCodexAuth(path string) bool {
 	var out bytes.Buffer
 	err := c.execute(probeTimeout, path, []string{"login", "status"}, &out, &out)
 	if !CodexLoggedIn(out.String(), err) {
-		c.log("codex: ログインしていません。`codex login` を実行してください（GPT worker は Claude にフォールバックします）")
+		c.log("codex: ログインしていません。`codex login` を実行してください（auto は利用可能な他の worker にフォールバックします）")
 		return true
 	}
 	c.log("codex: ログイン済み")
 	return false
+}
+
+// CheckCodexLogin rechecks login at handoff time.
+func CheckCodexLogin(path string, stderr io.Writer) bool {
+	c := checker{run: runCommand, stderr: stderr}
+	return path != "" && !c.checkCodexAuth(path)
 }
 
 func CodexLoggedIn(output string, err error) bool {

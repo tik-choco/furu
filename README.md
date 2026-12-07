@@ -1,6 +1,6 @@
 # furu
 
-`furu` は Claude Code または Codex を Orchestrator として起動する Go 製の CLI です。司令塔は MCP の `delegate` で作業を worker に委譲できます。通常は Claude が司令塔、Codex が worker ですが、Claude が利用できない場合は Codex が司令塔となり、引き続き worker を利用できます。
+`furu` は Claude Code、Codex または Google Antigravity CLI（`agy`）を Orchestrator として起動する Go 製の CLI です。司令塔は MCP の `delegate` で Codex・Claude・agy の worker に作業を委譲できます。通常は Claude が司令塔、Codex が優先 worker ですが、Claude が利用できない場合は Codex と agy の利用枠を比較して司令塔を切り替えます。
 
 ## インストール
 
@@ -10,22 +10,23 @@ go install github.com/tik-choco/furu/cmd/furu@latest
 go build -o bin/furu.exe ./cmd/furu
 ```
 
-`furu.exe` と `claude.exe` に PATH を通してください。Codex worker を使う場合は `codex login`、最新版の確認と更新を使う場合は `npm` が必要です。Linux と macOS では `go build -o bin/furu ./cmd/furu` でビルドできます。
+`furu.exe` と利用する各 CLI（`claude`、`codex`、`agy`）に PATH を通してください。Codex は `codex login`、agy は `agy` を起動してログインします。Claude Code と Codex の最新版確認には `npm` が必要です。agy の最新版は公式 GitHub Releases で確認します。Linux と macOS では `go build -o bin/furu ./cmd/furu` でビルドできます。
 
 ## コマンド
 
 | コマンド | 動作 |
 | --- | --- |
-| `furu [Claude の引数 ...]` | バージョンとログイン状態を確認し、Git を同期してから Claude を起動します。利用枠切れを検知した場合は Codex に切り替えます。 |
+| `furu [Claude の引数 ...]` | バージョンとログイン状態を確認し、Git を同期してから Claude を起動します。利用できない場合は Codex / agy を自動選択します。 |
 | `furu codex [Codex の引数 ...]` | Claude の利用枠やログイン状態に関係なく、同じ作業ディレクトリで Codex を司令塔として起動します。 |
+| `furu agy [agy の引数 ...]` | 同じ作業ディレクトリで agy を司令塔として起動します。初期プロンプトは `-i "依頼"`、非対話実行は `-p "依頼"`。 |
 | `furu codex --from-claude <session-id または transcript.jsonl>` | 指定した Claude の会話を公式の移行 API で取り込み、Codex の司令塔として再開します。 |
 | `furu --no-update [Claude の引数 ...]` | ログイン状態を確認し、キャッシュ済みのモデル情報を表示し、Git を同期してから Claude を起動します。 |
 | `furu --no-pull [Claude の引数 ...]` | Git の fetch、ブランチ切替の確認、fast-forward 更新を省略して Claude を起動します。 |
-| `furu doctor` | インストール済みのバージョン、npm の最新版、ログイン状態、使う commit コマンドを表示します。 |
-| `furu update` | 古い Claude Code と Codex を更新します。 |
+| `furu doctor` | 3つの CLI のバージョン、最新版、ログイン状態（agy は利用枠取得で確認）、使う commit コマンドを表示します。 |
+| `furu update` | Claude Code・Codex・agy を、最新版より古い場合にのみ更新します。 |
 | `furu config` | 設定ファイルのパスと有効な設定を表示し、設定の JSON に続けて使う commit コマンドと選択元を表示します。 |
 | `furu model` | モデル設定を表示し、端末からは対話形式で変更できます。 |
-| `furu status [--cached]` | Claude・Codex の利用枠と委譲実行実績を表示します。`--cached` は CLI に問い合わせません。 |
+| `furu status [--cached]` | Claude・Codex・agy の利用枠と委譲実行実績を表示します。`--cached` は CLI に問い合わせません。 |
 | `furu help` | ヘルプを表示します。 |
 | `furu mcp` | 司令塔が起動する stdio MCP サーバーです。 |
 
@@ -35,9 +36,9 @@ go build -o bin/furu.exe ./cmd/furu
 
 ### Claude の利用枠が切れた場合
 
-通常起動時に Claude Orchestrator の利用枠が枯渇していることを検知し、Codex が利用できる場合は Codex を司令塔として起動します。Codex にも furu の Orchestrator 用プロンプトと MCP の `delegate` が設定されるため、難易度別の worker、並列委譲、利用枠に応じたルーティングを利用できます。Codex の司令塔と Codex worker は同じ利用枠を共有します。引数なし、単一の初期プロンプト、または明示的な `--resume <Claude のセッション UUID>` が対象です。他の Claude 専用引数は Codex に転送しません。
+通常起動時は Claude を優先します。CLI がない、未ログイン、または Orchestrator モデルの利用枠が枯渇している場合、Codex と agy の適用対象の利用枠から、後述のスコア（Codex 優先、agy に15ポイントのペナルティ）で司令塔を選び、理由を表示します。片方が利用できなければ他方を選び、両方が利用できなければエラーにします。どの司令塔でも furu の Orchestrator 用プロンプトと MCP の `delegate` が設定されます。Codex の司令塔と Codex worker、および agy の同じモデルグループの司令塔と worker は利用枠を共有します。引数なし、単一の初期プロンプト、または明示的な `--resume <Claude のセッション UUID>` が対象です（UUID 指定時は公式移行が可能な Codex を優先します）。他の Claude 専用引数は転送しません。
 
-対話セッション中に利用枠が切れると、Claude の [StopFailure hook](https://code.claude.com/docs/en/hooks#stopfailure) で `rate_limit` を検知して対象の会話を記録します。API エラーが発生しない場合も、未完了のユーザープロンプトがあり利用枠の枯渇を確認できれば移行対象にします。Claude を `/exit` などで正常終了すると、furu が [Codex App Server の公式移行 API](https://learn.chatgpt.com/docs/app-server#detect-and-import-external-agent-config) でその会話だけを移行し、Codex の司令塔として再開します。Claude のプロセスを強制終了せず、終了時に履歴が確定してから移行するため、同じ端末で二つの対話画面が競合しません。Codex には中断した依頼を続ける指示を渡します。
+対話セッション中に利用枠が切れると、Claude の [StopFailure hook](https://code.claude.com/docs/en/hooks#stopfailure) で `rate_limit` を検知して対象の会話を記録します。API エラーが発生しない場合も、未完了のユーザープロンプトがあり利用枠の枯渇を確認できれば移行対象にします。Claude を `/exit` などで正常終了すると、Codex が利用可能なら furu が [Codex App Server の公式移行 API](https://learn.chatgpt.com/docs/app-server#detect-and-import-external-agent-config) でその会話だけを移行して再開します。Codex が利用枠切れ・未ログイン・未インストールで agy が利用可能な場合は、agy を起動し、Claude の transcript（`.jsonl`）のパスを初期プロンプトで渡して直前の依頼と進捗を読み取り継続するよう指示します。これは公式移行ではなく、新規会話から履歴を参照する方法です。Claude のプロセスを強制終了せず、履歴が確定した後に引き継ぐため、同じ端末で二つの対話画面が競合しません。
 
 移行済みの同じ履歴は Codex の公式移行記録と内容のハッシュで照合して再利用します。Claude の元の会話や作業ファイルは変更しません。Claude が異常終了した場合は自動移行せず、移行 API が利用できない場合と同様に元のセッション ID を使った再試行方法を表示します。利用枠が回復して Claude で正常にターンを完了した場合は保留中の引き継ぎを取り消します。
 
@@ -47,19 +48,20 @@ go build -o bin/furu.exe ./cmd/furu
 furu codex --from-claude <ClaudeのセッションUUID>
 ```
 
-UUID の代わりに Claude のセッション履歴 `.jsonl` のパスも指定できます。明示的な UUID なしの `-c` などでは別の会話や worker の履歴を誤って取り込まないよう、自動選択を行いません。履歴を特定せずに Codex を起動したい場合は以下を実行してください。
+UUID の代わりに Claude のセッション履歴 `.jsonl` のパスも指定できます。明示的な UUID なしの `-c` などでは別の会話や worker の履歴を誤って取り込まないよう、自動引き継ぎを行いません。履歴を特定せずに司令塔を指定したい場合は以下を実行してください。
 
 ```powershell
 furu codex
+furu agy
 ```
 
-このコマンドは Claude の事前確認と Git の同期を省略します。Codex のモデル設定は Codex の通常設定に従い、furu の MCP 設定は起動時のみ適用されるため、永続的な `config.toml` の変更は不要です。作業中のファイルはそのまま利用できます。Claude の利用枠が回復したら `furu` で再び Claude を起動できます。
+これらのコマンドは Claude の事前確認と Git の同期を省略します（利用枠の取得は行います）。Codex のモデル設定は Codex の通常設定に従い、furu の MCP 設定は起動時のみ適用されるため、永続的な `config.toml` の変更は不要です。agy はセッション専用の一時ディレクトリに `.agents/plugins/furu/` の MCP 設定、`.agents/agents/furu-orchestrator.md` のプロンプト、利用枠 hook を生成し、`--add-dir` と `--agent furu-orchestrator` で読み込みます。終了時に一時ディレクトリを削除し、永続的な `mcp_config.json` や `settings.json` は変更しません。作業中のファイルはそのまま利用できます。Claude の利用枠が回復したら `furu` で再び Claude を起動できます。
 
 セッションの移行処理は [OpenAI 公式の Claude Code 用 Codex プラグイン](https://github.com/openai/codex-plugin-cc/blob/main/plugins/codex/scripts/lib/codex.mjs) と同じ公式 API を使用します。移行の対象は会話であり、実行中のプロセス、承認状態、外部ツールの接続状態などがそのまま移行されるわけではありません。
 
 ## 画像の受け渡し
 
-`delegate` の `images` に画像ファイルのパス（絶対パス、または `cwd` からの相対パス）を渡すと、Codex には `-i` で画像を添付します。Claude には `task` にパスを追記し、Read ツールで開くよう指示します。
+`delegate` の `images` に画像ファイルのパス（絶対パス、または `cwd` からの相対パス）を渡すと、Codex には `-i` で画像を添付します。Claude と agy には `task` にパスを追記し、画像を開くよう指示します。agy では作業ディレクトリ外の画像の親ディレクトリを `--add-dir` で追加します。
 
 `write=true` で `cwd` の外にある画像を渡すと、Codex と Claude のどちらも `--add-dir` で画像の親ディレクトリを書き込み可能にします。
 
@@ -72,6 +74,8 @@ Windows では `%AppData%\furu\config.json` に設定を置けます。実際の
 ```json
 {
   "orchestrator": { "effort": "high" },
+  "orchestrator_agy": { "model": "gemini-pro-orchestrator-neon" },
+  "allow_premium_models": false,
   "worker_timeout_minutes": 45,
   "tiers": {
     "normal": { "codex": { "effort": "medium" } }
@@ -83,13 +87,20 @@ Windows では `%AppData%\furu\config.json` に設定を置けます。実際の
 
 ### 利用枠に応じた委譲
 
-既定では Claude の利用枠を計画・レビュー・統合に温存するため、まとまった調査・実装・テストを Codex worker に優先的に委譲します。`delegate` は常時読み込み対象になり、各ユーザープロンプトの開始時に利用状況を Claude に伝えます。直接作業の全面禁止は行いません。
+既定では Claude の利用枠を計画・レビュー・統合に温存するため、調査・実装・テストを小さく分割して Codex / agy worker に優先的に委譲します。worker に渡す入力は必要最小限にします（長い入力は利用枠を早く消費します）。Claude には UserPromptSubmit hook で、agy には PreInvocation hook でキャッシュ済みの利用状況を伝えます。agy の hook はユーザー入力・利用状況が変化したときだけ追加コンテキストを注入します。直接作業の全面禁止は行いません。
 
-起動時・セッションの稼働中と委譲時には、[Claude Code の公式 `/usage` コマンド](https://code.claude.com/docs/en/commands) と [Codex App Server の `account/rateLimits/read`](https://learn.chatgpt.com/docs/app-server) を使用してサブスクリプションの利用枠を取得します。通常は2分間キャッシュし、10分以上古いデータや取得できない利用枠は不明として扱います。Claude の [status line](https://code.claude.com/docs/en/statusline#rate-limit-usage) からは公式 JSON データも取得し、最新の値がある場合は重複する CLI 問い合わせを省略します。ただしモデル別の利用枠は独立して更新します。API キーからサブスクリプション残量を推定したり、認証トークンを直接読み取ったりしません。
+起動時・セッションの稼働中と委譲時には、[Claude Code の公式 `/usage` コマンド](https://code.claude.com/docs/en/commands)、[Codex App Server の `account/rateLimits/read`](https://learn.chatgpt.com/docs/app-server)、`agy usage --json` を使用してサブスクリプションの利用枠を取得します。agy の Gemini 枠と Claude/GPT 枠は独立して評価します。通常は2分間キャッシュし、10分以上古いデータや取得できない利用枠は不明として扱います。Claude の [status line](https://code.claude.com/docs/en/statusline#rate-limit-usage) からは公式 JSON データも取得し、最新の値がある場合は重複する CLI 問い合わせを省略します。ただしモデル別の利用枠は独立して更新します。agy の [status line](https://antigravity.google/docs/cli/statusline/) も quota JSON から利用率を更新し、既定の status line に furu の利用状況を追加表示します。API キーからサブスクリプション残量を推定したり、認証トークンを直接読み取ったりしません。
 
-`backend=auto` は Codex 優先を維持し、Codex の使用率が90%以上で Claude が60%以下かつ25ポイント以上の余裕がある場合は Claude worker を利用します。片方の適用対象の利用枠が枯渇している場合は利用可能な方を選び、双方が枯渇している場合はエラーを返します。選択した worker が見つからない、または起動できない場合はもう一方が利用可能なら切り替えます。利用枠が不明な場合は既存の Codex 優先・利用可否判定を使用します。明示的な backend 指定は維持し、既知の枯渇時のみ実行を止めます。worker の起動後に失敗したタスクは別バックエンドに自動再実行しません。
+`backend=auto` は以下の規則で worker を選びます。
 
-`furu status` で利用枠、リセット時刻、委譲試行・失敗・フォールバックの累計を確認できます。利用率のキャッシュと委譲メタデータ（時刻、モデル、難易度、所要時間、結果、選択理由）は設定ディレクトリ内の `usage/` に保存します。利用率のキャッシュは `CODEX_HOME` / `CLAUDE_CONFIG_DIR` で指定したプロファイルごとに分離します。タスク本文・画像・認証情報は記録しません。
+- 適用対象の利用枠の最大使用率を Pressure とし、Codex の score は Pressure、agy は Pressure + 15。score の小さい方を選び、同点なら Codex にします。
+- Codex / agy の利用可能な全候補が90%以上使用済みで、Claude が60%以下かつ各候補より25ポイント以上余裕がある場合は Claude worker を利用します。
+- 利用枠が不明なら通常は Codex 優先ですが、Codex が既知の85%以上で agy が利用可能（使用率不明）の場合は agy を選びます。
+- 利用枠が100%に達した候補や利用不可の候補を除外します。Codex と agy が共に利用不可なら Claude、全候補が利用不可ならエラーを返します。選択した worker が見つからない、または起動前に失敗した場合は残りの利用可能な候補を選び直します。
+
+明示的な backend 指定（`codex` / `claude` / `agy`）では自動切替を行いません。worker の起動後に失敗したタスクは別バックエンドで自動再実行しません。
+
+`furu status` で3つの CLI の利用枠、リセット時刻、委譲試行・失敗・フォールバックの累計を確認できます。利用率のキャッシュと委譲メタデータ（時刻、モデル、難易度、所要時間、結果、選択理由）は設定ディレクトリ内の `usage/` に保存します。利用率のキャッシュは `CODEX_HOME` / `CLAUDE_CONFIG_DIR`、agy はホームディレクトリと認証用環境変数のハッシュでプロファイルごとに分離します。タスク本文・画像・認証情報は記録しません。
 
 ```json
 {
@@ -98,7 +109,20 @@ Windows では `%AppData%\furu\config.json` に設定を置けます。実際の
 }
 ```
 
-`adaptive_delegation: false` で動的な利用枠取得・ルーティング・計測・Hook（利用上限時の自動引き継ぎを含む）を無効化できます。`usage_statusline: false` で既存のカスタム status line を維持できます（furu の定期取得とルーティングは継続します）。furu が設定する status line は起動した Claude セッション内のみ適用されます。
+`adaptive_delegation: false` で動的な利用枠取得・ルーティング・計測・Hook（利用上限時の自動引き継ぎを含む）を無効化できます。`usage_statusline: false` で既存のカスタム status line を維持できます（furu の定期取得とルーティングは継続します）。furu が設定する status line は起動した Claude / agy セッション内のみ適用されます。
+
+### agy worker
+
+調査のみ（`write=false`）は `--mode plan --sandbox`、書き込みあり（`write=true`）は `--mode accept-edits --sandbox` とセッション内の `toolPermission: proceed-in-sandbox` で実行します。既存の権限ルールに従い、永続設定は変更しません。
+
+| tier | agy の既定モデル | effort |
+| --- | --- | --- |
+| simple | gemini-hydrogen | medium |
+| normal | gemini-neon | high |
+| hard | gemini-neon | xhigh |
+| very_hard | gemini-neon | xhigh |
+
+契約によって Gemini Carbon が利用できないため、既定では Neon を使用します。`agy models` のカタログ（キャッシュを含む）に設定したモデルが見つからない場合、worker は `gemini-neon` の利用可能な最も近い effort に、Orchestrator は `gemini-pro-orchestrator-neon` に差し替え、理由を表示します。カタログを取得できずキャッシュもない場合は設定をそのまま渡します。明示的に設定した Carbon が利用可能ならそのまま使用します。
 
 ### commit コマンド
 
@@ -116,7 +140,9 @@ Windows では `%AppData%\furu\config.json` に設定を置けます。実際の
 
 ## モデル設定
 
-既定では Codex の `sol` / `astra` と Claude の `opus` / `sonnet` / `haiku` を使い、各ファミリーの最新モデルに追従します。通常起動時に Codex のカタログを更新し、取得に失敗した場合は前回のキャッシュを使います。固定したい場合はモデル ID を指定します。
+既定では Codex の `sol`、Claude の `opus` / `sonnet` / `haiku`、agy の Gemini ファミリーを使い、各ファミリーの最新モデルに追従します。通常起動時に Codex のカタログを更新し、`furu model` や agy の起動時には agy のモデル一覧も取得します。取得に失敗した場合は前回のキャッシュを使います。固定したい場合はモデル ID を指定します。agy の Orchestrator 既定値は Orchestrator (Neon)（`gemini-pro-orchestrator-neon`、effort 指定なし）です。
+
+`allow_premium_models` は既定で `false` です。Codex の Astra（ID に `astra` を含むモデル）と Claude の Fable（ID に `fable` を含むモデル）は、設定していても許可されていなければ worker 起動時にそれぞれ `sol` / `opus` に差し替えます（effort は維持）。Claude の Orchestrator 設定も同様ですが、起動引数の `--model` で明示的に指定したモデルはそのまま渡します。Codex Orchestrator は Codex の通常設定に従います。`furu model` / `furu config` で差し替え対象を確認でき、worker の結果ヘッダにも理由を表示します。使用する場合は `"allow_premium_models": true` を設定し、目的のモデルを明示的に指定してください。許可しても `very_hard` の Codex 既定値は `sol xhigh` のままです。
 
 ```powershell
 furu model
@@ -124,12 +150,15 @@ furu model list
 furu model set hard codex gpt-6.3-sol
 furu model set vh codex astra xhigh
 furu model set o claude opus max
+furu model set o ag gemini-pro-orchestrator-neon
+furu model set n ag gemini-neon high
 furu model set n codex --effort high
 furu model reset hard
+furu model reset o ag
 furu model reset
 ```
 
-`set` で effort を省略すると現在値を維持します。`reset` は指定した対象のモデル設定を既定値に戻し、対象を省略すると全対象を戻します。対象の略称は `o`、`s`、`n`、`h`、`vh`、バックエンドの略称は `cx`（Codex）と `cl`（Claude）です。Orchestrator には Claude を指定できます。
+`set` で effort を省略すると現在値を維持します（agy の effort 付きモデル ID はその effort が優先されます）。agy の Orchestrator バリアントには effort を付けません。`reset` は指定した対象のモデル設定を既定値に戻し、対象を省略すると全対象を戻します。バックエンドも指定すると、その設定だけを既定値に戻します。対象の略称は `o`、`s`、`n`、`h`、`vh`、バックエンドの略称は `cx`（Codex）、`cl`（Claude）、`ag`（agy）です。Orchestrator には Claude と agy のモデルを指定できます。
 
 ## ライセンス
 

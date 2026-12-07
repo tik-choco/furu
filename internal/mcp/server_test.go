@@ -85,6 +85,7 @@ func TestInitializeAndList(t *testing.T) {
 	images := schema.Properties["images"]
 	if !slices.Equal(schema.Required, []string{"task", "tier"}) ||
 		!slices.Equal(schema.Properties["tier"].Enum, []string{"simple", "normal", "hard", "very_hard"}) ||
+		!slices.Equal(schema.Properties["backend"].Enum, []string{"auto", "codex", "claude", "agy"}) ||
 		string(schema.Properties["backend"].Default) != `"auto"` ||
 		string(schema.Properties["write"].Default) != "false" ||
 		images.Type != "array" || string(images.Items) != `{"type":"string"}` {
@@ -92,6 +93,13 @@ func TestInitializeAndList(t *testing.T) {
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		t.Errorf("expected no response to notifications, got %v", err)
+	}
+}
+
+func TestAgyDelegateArgument(t *testing.T) {
+	args, err := parseCall(json.RawMessage(`{"name":"delegate","arguments":{"task":"test","tier":"normal","backend":"agy"}}`))
+	if err != nil || args.Backend != "agy" {
+		t.Fatal(args, err)
 	}
 }
 

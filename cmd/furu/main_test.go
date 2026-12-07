@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tik-choco/furu/internal/config"
 	"github.com/tik-choco/furu/internal/launch"
 	"github.com/tik-choco/furu/internal/preflight"
 	usagepkg "github.com/tik-choco/furu/internal/usage"
@@ -46,6 +47,73 @@ func TestLaunchArgs(t *testing.T) {
 				t.Fatalf("launchArgs = %q, %v, %v, want %q, %v, %v", got, noUpdate, noPull, tc.want, tc.noUpdate, tc.noPull)
 			}
 		})
+	}
+}
+
+func TestOrchestratorFallback(t *testing.T) {
+	now := time.Now()
+	cfg := config.Defaults()
+	snap := func(p float64) usagepkg.Snapshot {
+		return usagepkg.Snapshot{ObservedAt: now, Windows: []usagepkg.Window{{Used: p}}}
+	}
+	ready := preflight.Result{ClaudePath: "claude", CodexPath: "codex", AgyPath: "agy"}
+	for _, tc := range []struct {
+		name           string
+		paths          preflight.Result
+		cl, cx, ag     usagepkg.Snapshot
+		args, fallback []string
+		want           string
+	}{
+		{"Claude preferred", ready, snap(99), snap(0), snap(0), nil, nil, "claude"},
+		{"Codex preferred", ready, snap(100), snap(30), snap(20), nil, nil, "codex"},
+		{"agy headroom", ready, snap(100), snap(70), snap(20), []string{"hello"}, []string{"-i", "hello"}, "agy"},
+		{"agy unavailable", ready, snap(100), snap(90), usagepkg.Snapshot{ObservedAt: now, Unavailable: true, Error: "not logged in"}, nil, nil, "codex"},
+		{"Codex exhausted", ready, snap(100), snap(100), snap(40), nil, nil, "agy"},
+		{"Codex signed out", preflight.Result{ClaudePath: "claude", ClaudeAuthFailed: true, CodexPath: "codex", CodexAuthFailed: true, AgyPath: "agy"}, snap(0), snap(0), snap(20), nil, nil, "agy"},
+		{"agy missing", preflight.Result{CodexPath: "codex"}, snap(100), snap(99), snap(0), nil, nil, "codex"},
+		{"Codex missing", preflight.Result{AgyPath: "agy"}, snap(100), snap(0), snap(0), nil, nil, "agy"},
+		{"both unknown", ready, snap(100), usagepkg.Snapshot{}, usagepkg.Snapshot{}, nil, nil, "codex"},
+		{"agy unknown high Codex", ready, snap(100), snap(85), usagepkg.Snapshot{}, nil, nil, "agy"},
+		{"all exhausted", ready, snap(100), snap(100), snap(100), nil, nil, ""},
+		{"agy literal", ready, snap(100), snap(100), snap(0), []string{"--", "--hello"}, []string{"-i", "--hello"}, "agy"},
+		{"agy resume UUID", ready, snap(100), snap(100), snap(0), []string{"--resume", "11111111-2222-4333-8444-555555555555"}, []string{"--from-claude", "11111111-2222-4333-8444-555555555555"}, "agy"},
+		{"resume prefers official import", ready, snap(100), snap(99), snap(0), []string{"--resume=11111111-2222-4333-8444-555555555555"}, []string{"--from-claude", "11111111-2222-4333-8444-555555555555"}, "codex"},
+		{"agy rejects Claude-specific args", ready, snap(100), snap(100), snap(0), []string{"--continue"}, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reason, args, err := orchestratorFallback(tc.paths, tc.cl, tc.cx, tc.ag, cfg, tc.args, now)
+			if tc.want == "" {
+				if err == nil {
+					t.Fatal("expected error", got, reason, args)
+				}
+				return
+			}
+			if err != nil || got != tc.want || reason == "" || !slices.Equal(args, tc.fallback) {
+				t.Fatalf("got %q (%s) %v %v, want %q %v", got, reason, args, err, tc.want, tc.fallback)
+			}
+		})
+	}
+}
+
+func TestHandoffBackend(t *testing.T) {
+	now := time.Now()
+	cfg := config.Defaults()
+	blocked := usagepkg.Snapshot{ObservedAt: now, Windows: []usagepkg.Window{{Used: 100}}}
+	ready := preflight.Result{CodexPath: "codex", AgyPath: "agy"}
+	for _, tc := range []struct {
+		paths  preflight.Result
+		cx, ag usagepkg.Snapshot
+		want   string
+	}{
+		{ready, usagepkg.Snapshot{}, usagepkg.Snapshot{}, "codex"},
+		{ready, blocked, usagepkg.Snapshot{}, "agy"},
+		{preflight.Result{AgyPath: "agy"}, usagepkg.Snapshot{}, usagepkg.Snapshot{}, "agy"},
+		{preflight.Result{CodexPath: "codex", CodexAuthFailed: true, AgyPath: "agy"}, usagepkg.Snapshot{}, usagepkg.Snapshot{}, "agy"},
+		{ready, blocked, blocked, ""},
+	} {
+		if backend, reason := handoffBackend(tc.paths, tc.cx, tc.ag, cfg.OrchestratorAgy.Model, now); backend != tc.want || reason == "" {
+			t.Fatal(backend, reason, tc.want)
+		}
 	}
 }
 

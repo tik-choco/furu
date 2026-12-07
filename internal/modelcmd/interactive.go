@@ -39,9 +39,9 @@ func (e *editor) edit(in io.Reader) error {
 }
 
 func (e *editor) editTarget(p prompt, target string) error {
-	backends := []string{"codex", "claude"}
+	backends := []string{"codex", "claude", "agy"}
 	if target == "orchestrator" {
-		backends = []string{"claude"}
+		backends = []string{"claude", "agy"}
 	}
 	choice, err := p.choose("Backend", backends, backends)
 	if err != nil || choice == "" {
@@ -56,6 +56,8 @@ func (e *editor) editTarget(p prompt, target string) error {
 	labels := values
 	if backend == "codex" {
 		values, labels = e.codexChoices()
+	} else if backend == "agy" {
+		values, labels = e.agyChoices()
 	}
 	value, err := p.choose("Model (choose a number or type an ID)", values, labels)
 	if err != nil || value == "" {
@@ -66,6 +68,12 @@ func (e *editor) editTarget(p prompt, target string) error {
 		return nil
 	}
 	efforts, _ := e.catalog.Efforts(backend, value)
+	if backend == "agy" {
+		if _, pinned := models.SplitAgyModel(value); pinned != "" {
+			return e.save(target, backend, config.Model{Model: value, Effort: pinned})
+		}
+		efforts, _ = e.agyCatalog.Efforts(value)
+	}
 	current := e.cfg.Model(target, backend)
 	message := fmt.Sprintf("Effort (Enter to keep %s)", current.Effort)
 	effort, err := p.choose(message, efforts, efforts)
@@ -81,14 +89,26 @@ func (e *editor) editTarget(p prompt, target string) error {
 	return e.save(target, backend, config.Model{Model: value, Effort: effort})
 }
 
+func (e *editor) agyChoices() (values, labels []string) {
+	for _, family := range models.AgyFamilies() {
+		values = append(values, family)
+		labels = append(labels, e.agyCatalog.Label(family))
+	}
+	for _, id := range e.agyCatalog.IDs {
+		values = append(values, id)
+		labels = append(labels, id)
+	}
+	return values, labels
+}
+
 func (e *editor) codexChoices() (values, labels []string) {
 	for _, family := range e.catalog.Families() {
 		values = append(values, family)
-		labels = append(labels, e.catalog.Label("codex", family))
+		labels = append(labels, e.catalog.Label("codex", family)+models.PremiumLabel(e.cfg, e.catalog, "codex", family))
 	}
 	for _, model := range e.catalog.Codex {
 		values = append(values, model.Slug)
-		labels = append(labels, model.Slug)
+		labels = append(labels, model.Slug+models.PremiumLabel(e.cfg, e.catalog, "codex", model.Slug))
 	}
 	return values, labels
 }

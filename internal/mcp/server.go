@@ -262,9 +262,9 @@ func parseCall(raw json.RawMessage) (worker.Request, error) {
 		return worker.Request{}, fmt.Errorf("tier must be simple, normal, hard, or very_hard")
 	}
 	switch args.Backend {
-	case "auto", "codex", "claude":
+	case "auto", "codex", "claude", "agy":
 	default:
-		return worker.Request{}, fmt.Errorf("backend must be auto, codex, or claude")
+		return worker.Request{}, fmt.Errorf("backend must be auto, codex, claude, or agy")
 	}
 	return args, nil
 }
@@ -272,7 +272,7 @@ func parseCall(raw json.RawMessage) (worker.Request, error) {
 func delegateTool() map[string]any {
 	return map[string]any{
 		"name":        "delegate",
-		"description": "Delegate a self-contained implementation, investigation, or testing task to a worker before doing it yourself. Auto selects the backend using available usage information, with Codex as the default. Returns a final report.",
+		"description": "Delegate a self-contained implementation, investigation, or testing task to a worker before doing it yourself. Auto balances Codex and Google Antigravity (agy) using their usage limits, preferring Codex by default and reserving Claude for orchestration. Astra/Fable workers require allow_premium_models. Returns a final report.",
 		"_meta":       map[string]any{"anthropic/alwaysLoad": true},
 		"inputSchema": map[string]any{
 			"type":     "object",
@@ -291,7 +291,7 @@ func delegateTool() map[string]any {
 					"type": "string", "description": "Working directory. Defaults to the MCP server's working directory.",
 				},
 				"backend": map[string]any{
-					"type": "string", "enum": []string{"auto", "codex", "claude"}, "default": "auto",
+					"type": "string", "enum": []string{"auto", "codex", "claude", "agy"}, "default": "auto",
 				},
 				"images": map[string]any{
 					"type": "array", "items": map[string]any{"type": "string"},

@@ -20,6 +20,12 @@ func Run(args []string, cfg config.Config, path string, interactive bool, in io.
 			return models.Catalog{}, fmt.Errorf("find codex: %w", err)
 		}
 		return models.Fetch(codexPath, cli.Command)
+	}, fetchAgy: func() (models.AgyCatalog, error) {
+		agyPath, err := exec.LookPath("agy")
+		if err != nil {
+			return models.AgyCatalog{}, fmt.Errorf("find agy: %w", err)
+		}
+		return models.FetchAgy(agyPath, cli.Command)
 	}}
 	return e.run(args, interactive, in)
 }
@@ -31,6 +37,8 @@ type editor struct {
 	fetch       func() (models.Catalog, error)
 	catalog     models.Catalog
 	refreshed   bool
+	fetchAgy    func() (models.AgyCatalog, error)
+	agyCatalog  models.AgyCatalog
 }
 
 func (e *editor) run(args []string, interactive bool, in io.Reader) error {
@@ -64,19 +72,31 @@ func (e *editor) run(args []string, interactive bool, in io.Reader) error {
 			return err
 		}
 	case "reset":
-		var target string
+		var target, backend string
 		switch len(args) {
 		case 1:
-		case 2:
+		case 2, 3:
 			var err error
 			target, err = config.ParseTarget(args[1])
 			if err != nil {
 				return err
 			}
+			if len(args) == 3 {
+				backend, err = config.ParseBackend(target, args[2])
+				if err != nil {
+					return err
+				}
+			}
 		default:
-			return errors.New("usage: furu model reset [<target>]")
+			return errors.New("usage: furu model reset [<target> [<backend>]]")
 		}
-		cfg, err := config.ResetModels(e.path, target)
+		var cfg config.Config
+		var err error
+		if backend != "" {
+			cfg, err = config.ResetModel(e.path, target, backend)
+		} else {
+			cfg, err = config.ResetModels(e.path, target)
+		}
 		if err != nil {
 			return err
 		}
@@ -95,6 +115,17 @@ func (e *editor) readCatalog() {
 	if !e.catalog.Fresh() {
 		e.refresh()
 	}
+	if e.fetchAgy != nil {
+		path := models.AgyCachePath(models.CachePath(e.path))
+		e.agyCatalog, _ = models.ReadAgyCache(path)
+		if !e.agyCatalog.Fresh() {
+			var err error
+			e.agyCatalog, err = models.RefreshAgy(path, e.agyCatalog, e.fetchAgy)
+			if err != nil {
+				fmt.Fprintf(e.stderr, "furu: warning: refresh agy model catalog: %v\n", err)
+			}
+		}
+	}
 }
 
 func (e *editor) refresh() {
@@ -107,9 +138,9 @@ func (e *editor) refresh() {
 }
 
 func (e *editor) show() {
-	models.PrintTable(e.out, e.cfg, e.catalog)
+	models.PrintTable(e.out, e.cfg, e.catalog, e.agyCatalog)
 	fmt.Fprintln(e.out, "config:", e.path)
-	models.WarnEfforts(e.stderr, e.cfg, e.catalog)
+	models.WarnEfforts(e.stderr, e.cfg, e.catalog, e.agyCatalog)
 }
 
 func (e *editor) list() {
@@ -118,15 +149,39 @@ func (e *editor) list() {
 		fmt.Fprintf(e.out, "  %s\t%s\n", model.Slug, strings.Join(model.Efforts, ", "))
 	}
 	fmt.Fprintln(e.out, "Claude families:", strings.Join(models.ClaudeFamilies(), ", "))
-	models.WarnEfforts(e.stderr, e.cfg, e.catalog)
+	fmt.Fprintln(e.out, "agy families:", strings.Join(models.AgyFamilies(), ", "))
+	fmt.Fprintln(e.out, "agy model IDs:")
+	for _, id := range e.agyCatalog.IDs {
+		fmt.Fprintln(e.out, "  "+id)
+	}
+	models.WarnEfforts(e.stderr, e.cfg, e.catalog, e.agyCatalog)
 }
 
 func (e *editor) save(target, backend string, change config.Model) error {
+	if backend == "agy" {
+		if change.Model == "" && change.Effort != "" {
+			// An effort-only edit of a pinned variant selects another
+			// effort of the same base model.
+			current := e.cfg.Model(target, backend).Model
+			if base, pinned := models.SplitAgyModel(current); pinned != "" {
+				change.Model = base
+			}
+		}
+		if _, pinned := models.SplitAgyModel(change.Model); pinned != "" {
+			if change.Effort != "" && change.Effort != pinned {
+				return fmt.Errorf("agy model %q conflicts with effort %q", change.Model, change.Effort)
+			}
+			change.Effort = pinned
+		}
+	}
 	cfg, err := config.SetModel(e.path, target, backend, change)
 	if err != nil {
 		return err
 	}
 	e.cfg = cfg
+	if change.Model != "" && models.PremiumLabel(e.cfg, e.catalog, backend, change.Model) != "" {
+		fmt.Fprintln(e.stderr, `furu: premium model saved; set "allow_premium_models": true in config.json to enable it`)
+	}
 	e.show()
 	return nil
 }
@@ -170,7 +225,21 @@ func (e *editor) validateModel(backend, value string) error {
 	if err := validateToken("model", value); err != nil {
 		return err
 	}
+	if backend == "agy" {
+		if models.IsAgyFamily(value) {
+			if _, ok := e.agyCatalog.Resolve(value); !ok {
+				fmt.Fprintf(e.stderr, "furu: warning: agy model family %q could not be resolved\n", value)
+			}
+		}
+		// Like Claude, agy can accept custom model identifiers.
+		return nil
+	}
 	if backend != "codex" {
+		return nil
+	}
+	// Premium IDs may be absent from the currently entitled catalog. Save
+	// the explicit choice and apply the execution gate independently.
+	if config.PremiumAlternative(backend, value) != "" {
 		return nil
 	}
 	if models.IsFamily(value) {

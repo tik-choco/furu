@@ -15,21 +15,54 @@ func TestLoadMissing(t *testing.T) {
 	}
 }
 
+func TestPremiumPolicyAndDefaults(t *testing.T) {
+	for _, input := range []string{`{}`, `{"allow_premium_models":false}`, `{"allow_premium_models":true}`} {
+		cfg, err := decode("config.json", []byte(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		allow := strings.Contains(input, "true")
+		if cfg.PremiumModelsAllowed() != allow || cfg.Tiers["very_hard"].Codex != (Model{Model: "sol", Effort: "xhigh"}) ||
+			cfg.Tiers["very_hard"].Agy != (Model{Model: "gemini-neon", Effort: "xhigh"}) || cfg.OrchestratorAgy.Model != "gemini-pro-orchestrator-neon" {
+			t.Fatal(cfg)
+		}
+		for _, tc := range []struct{ backend, id, alternative string }{
+			{"codex", "astra", "sol"}, {"codex", "GPT-6.2-ASTRA", "sol"},
+			{"claude", "claude-FABLE-5-2", "opus"}, {"claude", "fable", "opus"},
+			{"codex", "sol", ""}, {"claude", "opus", ""}, {"agy", "gemini-carbon", ""},
+		} {
+			want := tc.id
+			blocked := !allow && tc.alternative != ""
+			if blocked {
+				want = tc.alternative
+			}
+			got, note := cfg.GatePremium(tc.backend, Model{Model: tc.id, Effort: "xhigh"})
+			if got != (Model{Model: want, Effort: "xhigh"}) || (note != "") != blocked {
+				t.Fatal(tc, got, note)
+			}
+		}
+	}
+}
+
 func TestLoadMerge(t *testing.T) {
 	path := writeConfig(t, `{
 		"orchestrator": {"model": "custom"},
+		"orchestrator_agy": {"model": "gemini-pro-orchestrator-neon"},
 		"worker_timeout_minutes": 45,
 		"tiers": {
-			"normal": {"codex": {"model": "", "effort": "medium"}},
-			"hard": {"claude": {"model": "custom-worker"}}
+			"normal": {"codex": {"model": "", "effort": "medium"}, "agy": {"effort": "low"}},
+			"hard": {"claude": {"model": "custom-worker"}, "agy": {"model": "claude-opus-5-5"}}
 		}
 	}`)
 	want := Defaults()
+	want.OrchestratorAgy.Model = "gemini-pro-orchestrator-neon"
 	want.Orchestrator.Model = "custom"
 	want.WorkerTimeoutMinutes = 45
 	normal, hard := want.Tiers["normal"], want.Tiers["hard"]
 	normal.Codex.Effort = "medium"
+	normal.Agy.Effort = "low"
 	hard.Claude.Model = "custom-worker"
+	hard.Agy.Model = "claude-opus-5-5"
 	want.Tiers["normal"], want.Tiers["hard"] = normal, hard
 
 	got, err := loadFile(path)
@@ -42,6 +75,7 @@ func TestLoadErrorsIncludePath(t *testing.T) {
 	for name, input := range map[string]string{
 		"unknown top-level field": `{"unknown": true}`,
 		"unknown nested field":    `{"tiers":{"normal":{"codex":{"unknown":true}}}}`,
+		"unknown agy field":       `{"tiers":{"normal":{"agy":{"unknown":true}}}}`,
 		"multiple values":         `{} {}`,
 		"null root":               `null`,
 		"invalid timeout":         `{"worker_timeout_minutes":0}`,

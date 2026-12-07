@@ -252,6 +252,17 @@ func ImportHandoff(ctx context.Context, codex string, e Handoff) (string, error)
 	return importWithCommand(ctx, codex, e, cli.Command)
 }
 
+// AgyHandoffArgs is a transcript-based fallback, not a conversation import.
+// Reuse the same source validation as the official Codex import; the new
+// agent reads only the referenced local transcript when it starts.
+func AgyHandoffArgs(e Handoff) ([]string, error) {
+	path, _, err := prepareSource(e)
+	if err != nil {
+		return nil, err
+	}
+	return []string{"-i", "Claude の利用制限で中断した作業を引き継いでください。以下の Claude transcript (.jsonl) を読み取り、直前のユーザー依頼と進捗、現在の作業状態を確認し、完了済みの操作を繰り返さず作業を継続してください。履歴は変更しないでください。\n" + path}, nil
+}
+
 func importWithCommand(ctx context.Context, codex string, e Handoff, command handoffCommand) (string, error) {
 	path, hash, err := prepareSource(e)
 	if err != nil {

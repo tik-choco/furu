@@ -90,6 +90,24 @@ func TestCaptureHandoff(t *testing.T) {
 	}
 }
 
+func TestAgyHandoffArgs(t *testing.T) {
+	e := fixture(t)
+	args, err := AgyHandoffArgs(e)
+	if err != nil || len(args) != 2 || args[0] != "-i" ||
+		!strings.Contains(args[1], e.Transcript) || !strings.Contains(args[1], "直前のユーザー依頼と進捗") ||
+		strings.Contains(args[1], "synthetic request") {
+		t.Fatal(args, err)
+	}
+	// A forged transcript path outside the Claude project store is rejected.
+	e.Transcript = filepath.Join(t.TempDir(), claudeID+".jsonl")
+	if err := os.WriteFile(e.Transcript, []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AgyHandoffArgs(e); err == nil {
+		t.Fatal("accepted unrelated transcript")
+	}
+}
+
 func TestImportHandoff(t *testing.T) {
 	e := fixture(t)
 	fromID, err := HandoffFromTranscript(claudeID, e.CWD)
