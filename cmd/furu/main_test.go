@@ -50,6 +50,28 @@ func TestLaunchArgs(t *testing.T) {
 	}
 }
 
+func TestOrchestratorPlanCapacity(t *testing.T) {
+	now := time.Now()
+	paths := preflight.Result{CodexPath: "codex", AgyPath: "agy"}
+	cx := usagepkg.Snapshot{ObservedAt: now, Windows: []usagepkg.Window{{Used: 25}}}
+	ag := usagepkg.Snapshot{ObservedAt: now, Windows: []usagepkg.Window{{Used: 35}}}
+	cfg := config.Defaults()
+	check := func(want string) {
+		t.Helper()
+		got, reason, _, err := orchestratorFallback(paths, usagepkg.Snapshot{}, cx, ag, cfg, nil, now)
+		if err != nil || got != want {
+			t.Fatal(got, reason, err, want)
+		}
+	}
+	check("codex")
+	cfg.Plans = map[string]string{"agy": "ultra20"}
+	check("agy")
+	cfg.Capacity = map[string]float64{"agy": 1}
+	check("codex")
+	paths.ClaudePath = "claude"
+	check("claude") // preserve coordinator preference
+}
+
 func TestOrchestratorFallback(t *testing.T) {
 	now := time.Now()
 	cfg := config.Defaults()

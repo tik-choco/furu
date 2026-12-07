@@ -64,6 +64,12 @@ func TestLoadMerge(t *testing.T) {
 	hard.Claude.Model = "custom-worker"
 	hard.Agy.Model = "claude-opus-5-5"
 	want.Tiers["normal"], want.Tiers["hard"] = normal, hard
+	want.remember("orchestrator", "claude", Model{Model: "custom"})
+	want.remember("orchestrator", "agy", Model{Model: "gemini-pro-orchestrator-neon"})
+	want.remember("normal", "codex", Model{Effort: "medium"})
+	want.remember("normal", "agy", Model{Effort: "low"})
+	want.remember("hard", "claude", Model{Model: "custom-worker"})
+	want.remember("hard", "agy", Model{Model: "claude-opus-5-5"})
 
 	got, err := loadFile(path)
 	if err != nil || !reflect.DeepEqual(got, want) {

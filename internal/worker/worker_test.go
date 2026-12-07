@@ -36,7 +36,7 @@ func TestCodexArgs(t *testing.T) {
 		{true, "workspace-write", images, extraDirs, []string{"exec", "-i", images[0], "-i", images[1], "--add-dir", extraDirs[0]}},
 	} {
 		want := append(tc.prefix, "-m", "gpt-6.2-sol", "-c", `model_reasoning_effort="high"`,
-			"-s", tc.sandbox, "--skip-git-repo-check", "-C", cwd, "-o", output, "-")
+			"-s", tc.sandbox, "--skip-git-repo-check", "-C", cwd, "-o", output, "--json", "-")
 		if got := codexArgs(model, tc.write, cwd, output, tc.images, tc.dirs); !slices.Equal(got, want) {
 			t.Errorf("codex args = %q, want %q", got, want)
 		}
@@ -113,7 +113,7 @@ func TestClaudeArgs(t *testing.T) {
 		{false, extraDirs, []string{"-p", "--add-dir", extraDirs[0], "--add-dir", extraDirs[1]}, read},
 		{true, extraDirs, []string{"-p", "--add-dir", extraDirs[0], "--add-dir", extraDirs[1]}, write},
 	} {
-		want := append(tc.prefix, "--model", "claude-opus-5-5", "--effort", "medium", "--output-format", "text")
+		want := append(tc.prefix, "--model", "claude-opus-5-5", "--effort", "medium", "--output-format", "json")
 		want = append(want, tc.flags...)
 		if got := claudeArgs(model, tc.write, tc.dirs); !slices.Equal(got, want) {
 			t.Errorf("claude args = %q, want %q", got, want)
@@ -339,7 +339,7 @@ func TestStaleCacheRefresh(t *testing.T) {
 
 func TestCodexFailureDoesNotFallBack(t *testing.T) {
 	r := testRunner(t, "worker-failure")
-	result := r.Run(context.Background(), Request{Task: "test", Tier: "simple", Backend: "auto"})
+	result := r.Run(context.Background(), Request{Task: "test", Tier: "normal", Backend: "auto"})
 	header, stderr, hasStderr := strings.Cut(result.Text, "\nstderr:\n")
 	if !result.IsError || !strings.Contains(header, "exit code 23)") || strings.Contains(header, "fallback:") {
 		t.Errorf("unexpected failure header: %q", header)
@@ -496,7 +496,10 @@ func TestWorkerProcess(t *testing.T) {
 			}
 			fmt.Fprintln(os.Stdout, `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","remaining_fraction":0.95}]}]}}}`)
 		case "models":
-			fmt.Fprintln(os.Stdout, "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)")
+			fmt.Fprintln(os.Stdout, "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)")
+			if mode == "retry-catalog" {
+				fmt.Fprintln(os.Stdout, "gemini-4-carbon-high\tGemini 4 Carbon (High)")
+			}
 		case "--input-format":
 			var message struct {
 				Event   string `json:"event"`
@@ -512,6 +515,15 @@ func TestWorkerProcess(t *testing.T) {
 			fmt.Fprintln(os.Stdout, `{"event":"step_update"}`)
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"event": "result", "result": map[string]string{"status": "SUCCESS", "response": cwd + "\n" + message.Message.Content}})
 		case "-p":
+			if mode == "model-reject" || mode == "model-reject-progress" {
+				model := args[slices.Index(args, "--model")+1]
+				turns, conversation := 0, ""
+				if mode == "model-reject-progress" {
+					turns, conversation = 1, "session"
+				}
+				_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"status": "ERROR", "conversation_id": conversation, "num_turns": turns, "error": fmt.Sprintf(`invalid model selection (--model %q --effort "high"): model not available`, model), "response": "", "usage": map[string]int{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}})
+				os.Exit(1)
+			}
 			switch mode {
 			case "agy-error":
 				fmt.Fprintln(os.Stdout, `{"status":"ERROR","response":"","error":"invalid model selection"}`)
@@ -545,6 +557,8 @@ func TestWorkerProcess(t *testing.T) {
 		}
 		if mode == "premium" {
 			fmt.Fprintln(os.Stdout, `{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-6.2-astra","visibility":"list"}]}`)
+		} else if mode == "retry-catalog" {
+			fmt.Fprintln(os.Stdout, `{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-6.1-terra","visibility":"list"},{"slug":"gpt-6.1-luna","visibility":"list"}]}`)
 		} else {
 			fmt.Fprintln(os.Stdout, `{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}`)
 		}
@@ -563,6 +577,16 @@ func TestWorkerProcess(t *testing.T) {
 		t.Fatal("test process was not killed")
 	}
 	if args[0] == "exec" {
+		if mode == "model-reject" || mode == "model-reject-progress" {
+			model := args[slices.Index(args, "-m")+1]
+			message := fmt.Sprintf("The '%s' model is not supported when using Codex with a ChatGPT account.", model)
+			fmt.Fprintln(os.Stdout, `{"type":"thread.started"}`, `{"type":"turn.started"}`)
+			if mode == "model-reject-progress" {
+				fmt.Fprintln(os.Stdout, `{"type":"item.completed","item":{"type":"command_execution"}}`)
+			}
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"type": "turn.failed", "error": map[string]string{"message": message}})
+			os.Exit(1)
+		}
 		if mode == "worker-failure" {
 			fmt.Fprint(os.Stderr, "old output"+strings.Repeat("x", stderrLimit)+"tail")
 			os.Exit(23)
@@ -573,10 +597,19 @@ func TestWorkerProcess(t *testing.T) {
 		}
 		fmt.Fprint(os.Stdout, "discard this")
 	} else {
+		if mode == "model-reject" || mode == "model-reject-progress" {
+			model := args[slices.Index(args, "--model")+1]
+			used := 0
+			if mode == "model-reject-progress" {
+				used = 10
+			}
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"type": "result", "is_error": true, "terminal_reason": "api_error", "api_error_type": "not_found_error", "num_turns": 1, "duration_api_ms": 0, "modelUsage": map[string]any{}, "usage": map[string]int{"input_tokens": used, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "result": fmt.Sprintf("There's an issue with the selected model (%s). It may not exist or you may not have access to it. Run --model to pick a different model.", model)})
+			os.Exit(1)
+		}
 		if mode == "claude-worker-failure" {
 			os.Exit(23)
 		}
-		fmt.Fprint(os.Stdout, string(input))
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"type": "result", "result": string(input)})
 	}
 	os.Exit(0)
 }

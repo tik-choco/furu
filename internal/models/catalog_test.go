@@ -2,12 +2,33 @@ package models
 
 import (
 	"errors"
+	"github.com/tik-choco/furu/internal/config"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 )
+
+func TestCodexCatalogSelectionAndDowngrade(t *testing.T) {
+	m := config.Model{Model: "terra", Effort: "medium"}
+	c := Catalog{Codex: []Model{{Slug: "gpt-6.2-sol", Efforts: []string{"medium", "high"}}}}
+	got, _, note := c.SelectCodex(m)
+	if got.Model != "gpt-6.2-sol" || got.Effort != "medium" || note == "" {
+		t.Fatal(got, note)
+	}
+	c.Codex = append(c.Codex, Model{Slug: "gpt-6.1-terra", Efforts: []string{"medium"}})
+	got, _, note = c.SelectCodex(m)
+	if got.Model != "gpt-6.1-terra" || note != "" {
+		t.Fatal(got, note)
+	}
+	if got, ok := c.DownshiftCodex(config.Model{Model: "gpt-6.2-sol", Effort: "high"}); !ok || got.Model != "gpt-6.1-terra" || got.Effort != "medium" {
+		t.Fatal(got, ok)
+	}
+	if got, _, _ := (Catalog{Codex: []Model{}}).SelectCodex(config.Model{Model: "gpt-6.2-sol"}); got.Model != "" {
+		t.Fatal(got)
+	}
+}
 
 const fixture = `{"models":[
 	{"slug":"gpt-6.1-sol","visibility":"list","priority":1},

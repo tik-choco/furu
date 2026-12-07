@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,10 +11,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/tik-choco/furu/internal/atomicfile"
 	"github.com/tik-choco/furu/internal/cli"
+	"github.com/tik-choco/furu/internal/config"
 )
 
 const CacheLifetime = 24 * time.Hour
@@ -48,7 +51,7 @@ func (c Catalog) Available() bool {
 func (c Catalog) Find(slug string) (Model, bool) {
 	for _, entries := range [][]Model{c.Codex, c.unlisted} {
 		for _, model := range entries {
-			if model.Slug == slug {
+			if strings.EqualFold(model.Slug, slug) {
 				return model, true
 			}
 		}
@@ -148,7 +151,93 @@ func Fetch(path string, command Command) (Catalog, error) {
 }
 
 func CachePath(configPath string) string {
+	if profile := cli.ProfileDir("CODEX_HOME"); profile != "" {
+		hash := sha256.Sum256([]byte(profile))
+		return filepath.Join(filepath.Dir(configPath), fmt.Sprintf("models-cache-%x.json", hash[:12]))
+	}
 	return filepath.Join(filepath.Dir(configPath), "models-cache.json")
+}
+
+// SelectCodex respects an exact cataloged pin or resolves a visible family.
+// Only exact pins may be used unverified when there is no catalog at all.
+func (c Catalog) SelectCodex(m config.Model) (config.Model, string, string) {
+	original := m.Model
+	family := original
+	if match := slugPattern.FindStringSubmatch(strings.ToLower(original)); match != nil {
+		family = match[2]
+	}
+	if IsFamily(original) {
+		if entry, ok := c.Resolve(original); ok {
+			m.Model = entry.Slug
+			return m, original, ""
+		}
+	} else if _, ok := c.Find(original); ok || !c.Available() {
+		return m, "", ""
+	}
+	var alternatives []string
+	switch family {
+	case "terra":
+		alternatives = []string{"sol", "luna"}
+	case "astra":
+		alternatives = []string{"sol", "terra", "luna"}
+	case "sol":
+		alternatives = []string{"terra", "luna"}
+	default:
+		if !IsFamily(original) {
+			alternatives = []string{"sol", "terra", "luna"}
+		}
+	}
+	for _, alt := range alternatives {
+		if entry, ok := c.Resolve(alt); ok {
+			m.Model = entry.Slug
+			m.Effort = closestEffort(m.Effort, entry.Efforts)
+			return m, alt, fmt.Sprintf("codex model %q is not in the catalog; using %s", original, m.Model)
+		}
+	}
+	m.Model = ""
+	return m, "", fmt.Sprintf("codex model family %q could not be resolved", original)
+}
+
+// DownshiftCodex chooses a lower cataloged family, never an arbitrary ID.
+func (c Catalog) DownshiftCodex(m config.Model) (config.Model, bool) {
+	order := []string{"astra", "sol", "terra", "luna"}
+	parts := strings.Split(strings.ToLower(m.Model), "-")
+	if len(parts) < 3 || parts[0] != "gpt" {
+		return m, false
+	}
+	i := slices.Index(order, parts[2])
+	if i < 0 {
+		return m, false
+	}
+	for _, family := range order[i+1:] {
+		if entry, ok := c.Resolve(family); ok {
+			m.Model, m.Effort = entry.Slug, closestEffort(m.Effort, entry.Efforts)
+			return m, true
+		}
+	}
+	return m, false
+}
+
+func closestEffort(wanted string, supported []string) string {
+	if len(supported) == 0 || slices.Contains(supported, wanted) {
+		return wanted
+	}
+	levels := []string{"low", "medium", "high", "xhigh", "max"}
+	i := slices.Index(levels, wanted)
+	if i < 0 {
+		i = 2
+	}
+	best, distance := wanted, len(levels)
+	for j, level := range levels {
+		d := j - i
+		if d < 0 {
+			d = -d
+		}
+		if slices.Contains(supported, level) && d < distance {
+			best, distance = level, d
+		}
+	}
+	return best
 }
 
 func ReadCache(path string) (Catalog, error) {

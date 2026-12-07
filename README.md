@@ -22,11 +22,11 @@ go build -o bin/furu.exe ./cmd/furu
 | `furu codex --from-claude <session-id または transcript.jsonl>` | 指定した Claude の会話を公式の移行 API で取り込み、Codex の司令塔として再開します。 |
 | `furu --no-update [Claude の引数 ...]` | ログイン状態を確認し、キャッシュ済みのモデル情報を表示し、Git を同期してから Claude を起動します。 |
 | `furu --no-pull [Claude の引数 ...]` | Git の fetch、ブランチ切替の確認、fast-forward 更新を省略して Claude を起動します。 |
-| `furu doctor` | 3つの CLI のバージョン、最新版、ログイン状態（agy は利用枠取得で確認）、使う commit コマンドを表示します。 |
+| `furu doctor` | 3つの CLI のバージョン、最新版、ログイン状態（agy は利用枠取得で確認）、契約プラン・利用枠、使う commit コマンドを表示します。 |
 | `furu update` | Claude Code・Codex・agy を、最新版より古い場合にのみ更新します。 |
 | `furu config` | 設定ファイルのパスと有効な設定を表示し、設定の JSON に続けて使う commit コマンドと選択元を表示します。 |
 | `furu model` | モデル設定を表示し、端末からは対話形式で変更できます。 |
-| `furu status [--cached]` | Claude・Codex・agy の利用枠と委譲実行実績を表示します。`--cached` は CLI に問い合わせません。 |
+| `furu status [--cached]` | Claude・Codex・agy の利用枠、契約プラン・相対容量、委譲実行実績を表示します。`--cached` は CLI に問い合わせません。 |
 | `furu help` | ヘルプを表示します。 |
 | `furu mcp` | 司令塔が起動する stdio MCP サーバーです。 |
 
@@ -93,12 +93,12 @@ Windows では `%AppData%\furu\config.json` に設定を置けます。実際の
 
 `backend=auto` は以下の規則で worker を選びます。
 
-- 適用対象の利用枠の最大使用率を Pressure とし、Codex の score は Pressure、agy は Pressure + 15。score の小さい方を選び、同点なら Codex にします。
-- Codex / agy の利用可能な全候補が90%以上使用済みで、Claude が60%以下かつ各候補より25ポイント以上余裕がある場合は Claude worker を利用します。
+- 適用対象の利用枠の最大使用率を Pressure とし、残りの相対容量を `(100 - Pressure) × capacity` と見積もります。Codex の score は `100 - 残りの相対容量`、agy はこれに15を加えます。score の小さい方を選び、同点なら Codex にします。プラン不明で capacity=1 の場合は従来の Pressure / Pressure + 15 と同じです。Claude が利用できない場合の司令塔選択にも同じ式を使います。
+- Codex / agy の利用可能な全候補が90%以上使用済みで、Claude が60%以下かつ各候補より残りの相対容量が25以上多い場合は Claude worker を利用します。大容量の Claude でも60%の温存条件自体は維持し、司令塔用の枠を残します。
 - 利用枠が不明なら通常は Codex 優先ですが、Codex が既知の85%以上で agy が利用可能（使用率不明）の場合は agy を選びます。
 - 利用枠が100%に達した候補や利用不可の候補を除外します。Codex と agy が共に利用不可なら Claude、全候補が利用不可ならエラーを返します。選択した worker が見つからない、または起動前に失敗した場合は残りの利用可能な候補を選び直します。
 
-明示的な backend 指定（`codex` / `claude` / `agy`）では自動切替を行いません。worker の起動後に失敗したタスクは別バックエンドで自動再実行しません。
+明示的な backend 指定（`codex` / `claude` / `agy`）では自動切替を行いません。worker の起動後に失敗したタスクは別バックエンドで自動再実行しません。ただし CLI の構造化された応答からモデル選択の拒否で作業が始まっていないことを確認できた場合に限り、同じバックエンドの下位モデルで1回だけ再試行します。モデル・ツールの処理が始まった可能性がある場合、利用上限・通信エラー・タイムアウトや判定できない場合は再試行しません。差し替え理由は worker の結果ヘッダに表示します。
 
 `furu status` で3つの CLI の利用枠、リセット時刻、委譲試行・失敗・フォールバックの累計を確認できます。利用率のキャッシュと委譲メタデータ（時刻、モデル、難易度、所要時間、結果、選択理由）は設定ディレクトリ内の `usage/` に保存します。利用率のキャッシュは `CODEX_HOME` / `CLAUDE_CONFIG_DIR`、agy はホームディレクトリと認証用環境変数のハッシュでプロファイルごとに分離します。タスク本文・画像・認証情報は記録しません。
 
@@ -111,18 +111,51 @@ Windows では `%AppData%\furu\config.json` に設定を置けます。実際の
 
 `adaptive_delegation: false` で動的な利用枠取得・ルーティング・計測・Hook（利用上限時の自動引き継ぎを含む）を無効化できます。`usage_statusline: false` で既存のカスタム status line を維持できます（furu の定期取得とルーティングは継続します）。furu が設定する status line は起動した Claude / agy セッション内のみ適用されます。
 
+### 契約プランに応じた最適化
+
+Claude は `claude auth status` の `subscriptionType` / `planTier`、Codex は App Server の `account/rateLimits/read` の `planType`（なければ `account/read`）からプランを取得します。agy 1.5.25 の `agy usage --json` は利用枠のみを返し、ティアを公開していないため不明扱いにします。認証ファイル・トークンは直接読み取らず、取得したプラン名のみを利用枠キャッシュに保存します。プランが不明・古い場合は容量1、モデル設定は通常の既定値になります。
+
+```json
+{
+  "plans": { "claude": "max20", "codex": "pro", "agy": "ultra" },
+  "capacity": { "codex": 2 }
+}
+```
+
+`plans` の指定は自動検出より優先し、`capacity` にはバックエンドごとに正の相対容量を指定できます。`furu status` / `furu doctor` にプラン、取得元または設定元、相対容量を表示します。プランの既定の容量は各社の公開情報をもとにした目安です（異なるベンダー、5時間枠と週次枠、モデル間で厳密に比較できる値ではありません）。
+
+| backend | プラン | capacity |
+| --- | --- | ---: |
+| Claude | `free` / `pro` | 0.2 / 1 |
+| Claude | `max`（詳細不明） / `max5` / `max20` | 5 / 5 / 20 |
+| Claude | `team` / `teampremium` / `enterprise` / `ultra` | 1.5 / 5 / 1 / 10 |
+| Codex | `free` / `go` / `plus` | 0.25 / 0.25 / 1 |
+| Codex | `prolite`（`pro100`、`pro5x`） / `pro`（詳細不明） / `pro200`（`pro20x`） / `pro500` | 5 / 5 / 20 / 20 |
+| Codex | `business` / `businesspremium` / `enterprise` / `edu` | 1 / 5 / 1 / 1 |
+| agy | `free` / `plus` / `trial` / `pro` | 0.25 / 0.25 / 0.25 / 1 |
+| agy | `ultra`（詳細不明） / `ultra5` / `ultra20` / `enterprise` | 5 / 5 / 20 / 1 |
+
+[Claude Max](https://support.claude.com/en/articles/11049741-what-is-the-max-plan) の Pro 比5倍・従来の Max 20x、および [Ultra](https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan) の週次10倍、[Claude Team](https://claude.com/resources/articles/claude-team-updates) の Standard より大きい枠と Premium の Standard 比5倍、[ChatGPT Pro](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers) の従来の Plus 比5倍・20倍と追加増枠、[Antigravity のプラン倍率](https://antigravity.google/blog/changes-to-antigravity-plans) の Pro 比5倍・20倍を参考にしています。具体的な倍率が一定でないプランには保守的な推定値を採用します。agy の Claude/GPT 枠は Gemini 枠と別で、倍率も公開されていないため capacity=1（明示的な `capacity` 指定があればその値）とします。実際の使用感に合わせて上書きしてください。
+
+小容量プランでは `simple` 以外の既定モデル・effort を以下のように調整します。JSON でモデルまたは effort を明示した項目は、既定値と同じ値を指定した場合も個別に保持します。`furu model reset` で明示設定を取り除くと自動調整の対象に戻ります。既存の premium モデル制限とカタログ確認は引き続き適用します。
+
+- Claude Free / Pro: `hard` / `very_hard` の Opus を Sonnet に変更し、effort を1段下げます（`normal` と Orchestrator も effort を1段下げます。Orchestrator は計画・レビューの品質を保つため Opus を維持します）。直接作業は特に抑えるようガイダンスに反映します。
+- Codex Free / Go / Plus: `normal` の effort を medium、`hard` / `very_hard` を high にします。Codex Orchestrator は引き続き Codex の通常設定に従います。
+- agy Free / AI Plus / 通常の AI Pro trial: Neon を Hydrogen に変更し、effort を1段下げます。Orchestrator は Hydrogen medium に変更します。
+- `simple` はプランによらず Codex が `terra medium`、Claude が `haiku max`、agy が `gemini-hydrogen low` です。Codex カタログに Terra がなければ Sol を利用します。
+
 ### agy worker
 
 調査のみ（`write=false`）は `--mode plan --sandbox`、書き込みあり（`write=true`）は `--mode accept-edits --sandbox` とセッション内の `toolPermission: proceed-in-sandbox` で実行します。既存の権限ルールに従い、永続設定は変更しません。
 
 | tier | agy の既定モデル | effort |
 | --- | --- | --- |
-| simple | gemini-hydrogen | medium |
+| simple | gemini-hydrogen | low |
 | normal | gemini-neon | high |
 | hard | gemini-neon | xhigh |
 | very_hard | gemini-neon | xhigh |
 
-契約によって Gemini Carbon が利用できないため、既定では Neon を使用します。`agy models` のカタログ（キャッシュを含む）に設定したモデルが見つからない場合、worker は `gemini-neon` の利用可能な最も近い effort に、Orchestrator は `gemini-pro-orchestrator-neon` に差し替え、理由を表示します。カタログを取得できずキャッシュもない場合は設定をそのまま渡します。明示的に設定した Carbon が利用可能ならそのまま使用します。
+契約によって Gemini Carbon が利用できないため、既定では Neon を使用します。`agy models` のカタログ（キャッシュを含む）でモデルは利用可能だが effort が見つからない場合は、同じモデルの最も近い effort に差し替えます。モデルが見つからない場合、worker は `gemini-neon`、Orchestrator は `gemini-pro-orchestrator-neon` を優先し、Neon も利用できなければ Hydrogen に差し替えます。いずれもカタログにない場合は起動しません。カタログを取得できずキャッシュもない場合は設定をそのまま渡します。明示的に設定した Carbon が利用可能ならそのまま使用します。
 
 ### commit コマンド
 
@@ -140,7 +173,7 @@ Windows では `%AppData%\furu\config.json` に設定を置けます。実際の
 
 ## モデル設定
 
-既定では Codex の `sol`、Claude の `opus` / `sonnet` / `haiku`、agy の Gemini ファミリーを使い、各ファミリーの最新モデルに追従します。通常起動時に Codex のカタログを更新し、`furu model` や agy の起動時には agy のモデル一覧も取得します。取得に失敗した場合は前回のキャッシュを使います。固定したい場合はモデル ID を指定します。agy の Orchestrator 既定値は Orchestrator (Neon)（`gemini-pro-orchestrator-neon`、effort 指定なし）です。
+既定では Codex の `terra`（simple）/ `sol`、Claude の `opus` / `sonnet` / `haiku`、agy の Gemini ファミリーを使い、各ファミリーの最新モデルに追従します。通常起動時に Codex のカタログを更新し、`furu model` や agy の起動時には agy のモデル一覧も取得します。取得に失敗した場合は前回のキャッシュを使います。固定したい場合はモデル ID を指定します。カタログが取得できている場合は、存在しないモデル ID をそのまま起動せず利用可能な候補へ差し替えるかエラーにします。agy の Orchestrator 既定値は Orchestrator (Neon)（`gemini-pro-orchestrator-neon`、effort 指定なし）です。
 
 `allow_premium_models` は既定で `false` です。Codex の Astra（ID に `astra` を含むモデル）と Claude の Fable（ID に `fable` を含むモデル）は、設定していても許可されていなければ worker 起動時にそれぞれ `sol` / `opus` に差し替えます（effort は維持）。Claude の Orchestrator 設定も同様ですが、起動引数の `--model` で明示的に指定したモデルはそのまま渡します。Codex Orchestrator は Codex の通常設定に従います。`furu model` / `furu config` で差し替え対象を確認でき、worker の結果ヘッダにも理由を表示します。使用する場合は `"allow_premium_models": true` を設定し、目的のモデルを明示的に指定してください。許可しても `very_hard` の Codex 既定値は `sol xhigh` のままです。
 

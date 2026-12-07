@@ -30,11 +30,15 @@ type Config struct {
 	Tiers                map[string]Tier `json:"tiers"`
 	// CommitCommand selects auto-detection (empty or "auto"), plain "git",
 	// or an explicit commit wrapper.
-	CommitCommand      string `json:"commit_command,omitempty"`
-	GitSync            *bool  `json:"git_sync,omitempty"`
-	AdaptiveDelegation *bool  `json:"adaptive_delegation,omitempty"`
-	UsageStatusLine    *bool  `json:"usage_statusline,omitempty"`
-	AllowPremiumModels *bool  `json:"allow_premium_models,omitempty"`
+	CommitCommand      string             `json:"commit_command,omitempty"`
+	GitSync            *bool              `json:"git_sync,omitempty"`
+	AdaptiveDelegation *bool              `json:"adaptive_delegation,omitempty"`
+	UsageStatusLine    *bool              `json:"usage_statusline,omitempty"`
+	AllowPremiumModels *bool              `json:"allow_premium_models,omitempty"`
+	Plans              map[string]string  `json:"plans,omitempty"`
+	Capacity           map[string]float64 `json:"capacity,omitempty"`
+	DetectedPlans      map[string]string  `json:"-"` // launch-time observations only
+	explicit           map[string]explicitModel
 }
 
 func TierNames() []string {
@@ -48,9 +52,9 @@ func Defaults() Config {
 		WorkerTimeoutMinutes: 30,
 		Tiers: map[string]Tier{
 			"simple": {
-				Codex:  Model{Model: "sol", Effort: "medium"},
+				Codex:  Model{Model: "terra", Effort: "medium"},
 				Claude: Model{Model: "haiku", Effort: "max"},
-				Agy:    Model{Model: "gemini-hydrogen", Effort: "medium"},
+				Agy:    Model{Model: "gemini-hydrogen", Effort: "low"},
 			},
 			"normal": {
 				Codex:  Model{Model: "sol", Effort: "high"},
@@ -151,15 +155,17 @@ func loadFile(path string) (Config, error) {
 func decode(path string, data []byte) (Config, error) {
 	cfg := Defaults()
 	var overrides *struct {
-		Orchestrator         Model           `json:"orchestrator"`
-		OrchestratorAgy      Model           `json:"orchestrator_agy"`
-		WorkerTimeoutMinutes *int            `json:"worker_timeout_minutes"`
-		Tiers                map[string]Tier `json:"tiers"`
-		CommitCommand        string          `json:"commit_command"`
-		GitSync              *bool           `json:"git_sync"`
-		AdaptiveDelegation   *bool           `json:"adaptive_delegation"`
-		UsageStatusLine      *bool           `json:"usage_statusline"`
-		AllowPremiumModels   *bool           `json:"allow_premium_models"`
+		Orchestrator         Model              `json:"orchestrator"`
+		OrchestratorAgy      Model              `json:"orchestrator_agy"`
+		WorkerTimeoutMinutes *int               `json:"worker_timeout_minutes"`
+		Tiers                map[string]Tier    `json:"tiers"`
+		CommitCommand        string             `json:"commit_command"`
+		GitSync              *bool              `json:"git_sync"`
+		AdaptiveDelegation   *bool              `json:"adaptive_delegation"`
+		UsageStatusLine      *bool              `json:"usage_statusline"`
+		AllowPremiumModels   *bool              `json:"allow_premium_models"`
+		Plans                map[string]string  `json:"plans"`
+		Capacity             map[string]float64 `json:"capacity"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -185,16 +191,32 @@ func decode(path string, data []byte) (Config, error) {
 	}
 	cfg.Orchestrator.merge(overrides.Orchestrator)
 	cfg.OrchestratorAgy.merge(overrides.OrchestratorAgy)
+	cfg.remember("orchestrator", "claude", overrides.Orchestrator)
+	cfg.remember("orchestrator", "agy", overrides.OrchestratorAgy)
 	cfg.CommitCommand = overrides.CommitCommand
 	cfg.GitSync = overrides.GitSync
 	cfg.AdaptiveDelegation = overrides.AdaptiveDelegation
 	cfg.UsageStatusLine = overrides.UsageStatusLine
 	cfg.AllowPremiumModels = overrides.AllowPremiumModels
+	for backend, plan := range overrides.Plans {
+		if NormalizePlan(backend, plan) == "" {
+			return Config{}, fmt.Errorf("%s: unknown plans.%s %q", path, backend, plan)
+		}
+	}
+	for backend, capacity := range overrides.Capacity {
+		if (backend != "claude" && backend != "codex" && backend != "agy") || capacity <= 0 || capacity > 1e6 {
+			return Config{}, fmt.Errorf("%s: capacity.%s must be positive and at most 1000000 for a known backend", path, backend)
+		}
+	}
+	cfg.Plans, cfg.Capacity = overrides.Plans, overrides.Capacity
 	for name, override := range overrides.Tiers {
 		tier := cfg.Tiers[name]
 		tier.Codex.merge(override.Codex)
 		tier.Claude.merge(override.Claude)
 		tier.Agy.merge(override.Agy)
+		cfg.remember(name, "codex", override.Codex)
+		cfg.remember(name, "claude", override.Claude)
+		cfg.remember(name, "agy", override.Agy)
 		cfg.Tiers[name] = tier
 	}
 	return cfg, nil

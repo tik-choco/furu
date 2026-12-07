@@ -61,12 +61,17 @@ func run(args []string) (int, error) {
 			return 0, nil
 		case "doctor":
 			result := preflight.Check(preflight.Options{Versions: true, Login: true}, os.Stdout, os.Stderr)
-			preflight.CheckAgyLogin(result.AgyPath, os.Stderr)
-			cfg, _, err := config.Load()
+			cfg, path, err := config.Load()
 			if err != nil {
 				return 1, err
 			}
 			showCommit(commitcmd.Resolve(cfg.CommitCommand))
+			store := usagepkg.New(path, cfg)
+			_, _, agyUsage := store.RefreshAll(context.Background(), result.ClaudePath, result.CodexPath, result.AgyPath, true)
+			if result.AgyPath != "" {
+				preflight.ReportAgyLogin(agyUsage, os.Stderr)
+			}
+			fmt.Fprintln(os.Stdout, store.Summary(time.Now()))
 			return 0, nil
 		case "update":
 			preflight.Check(preflight.Options{Versions: true, Update: true}, os.Stdout, os.Stderr)
@@ -79,7 +84,7 @@ func run(args []string) (int, error) {
 		return 1, err
 	}
 	cachePath := models.CachePath(path)
-	usageStore := usagepkg.New(path)
+	usageStore := usagepkg.New(path, cfg)
 	if len(args) > 0 {
 		switch args[0] {
 		case "agy":
@@ -90,6 +95,7 @@ func run(args []string) (int, error) {
 			commit := commitcmd.Resolve(cfg.CommitCommand)
 			showCommit(commit)
 			defer refreshAndPoll(cfg, usageStore, cliPaths())()
+			cfg = withDetectedPlans(cfg, usageStore)
 			return launch.RunAgy(agyPath, cfg, commit, args[1:])
 		case "codex":
 			codexPath, err := exec.LookPath("codex")
@@ -99,6 +105,7 @@ func run(args []string) (int, error) {
 			commit := commitcmd.Resolve(cfg.CommitCommand)
 			showCommit(commit)
 			defer refreshAndPoll(cfg, usageStore, cliPaths())()
+			cfg = withDetectedPlans(cfg, usageStore)
 			if len(args) > 1 && args[1] == "--from-claude" {
 				if len(args) != 3 {
 					return 1, fmt.Errorf("usage: furu codex --from-claude <session-id|transcript.jsonl>")
@@ -190,10 +197,16 @@ func run(args []string) (int, error) {
 		claudeUsage, codexUsage, agyUsage = usageStore.RefreshAll(context.Background(), result.ClaudePath, result.CodexPath, result.AgyPath, false)
 		fmt.Fprintln(os.Stderr, usageStore.Summary(time.Now()))
 	}
+	cfg = withDetectedPlans(cfg, usageStore)
 	routingCfg := cfg
-	configured, _ := cfg.GatePremium("claude", cfg.Orchestrator)
+	optimized, _ := cfg.OptimizedModel("orchestrator", "claude", "")
+	configured, _ := cfg.GatePremium("claude", optimized)
 	if result.AgyPath != "" && !agyUsage.Unavailable && claudeUnavailableReason(result, claudeUsage, configured.Model, claudeArgs, time.Now()) != "" {
-		routingCfg.OrchestratorAgy, _ = launch.AgyCatalog(result.AgyPath).Select(cfg.OrchestratorAgy, true)
+		agyModel, _ := cfg.OptimizedModel("orchestrator", "agy", "")
+		routingCfg.OrchestratorAgy, _ = launch.AgyCatalog(result.AgyPath).Select(agyModel, true)
+		if routingCfg.OrchestratorAgy.Model == "" {
+			result.AgyPath = ""
+		}
 	}
 	backend, reason, fallbackArgs, err := orchestratorFallback(result, claudeUsage, codexUsage, agyUsage, routingCfg, claudeArgs, time.Now())
 	if err != nil {
@@ -237,6 +250,16 @@ func cliPaths() preflight.Result {
 	return preflight.Result{ClaudePath: cl, CodexPath: cx, AgyPath: ag}
 }
 
+func withDetectedPlans(cfg config.Config, store *usagepkg.Store) config.Config {
+	if cfg.AdaptiveEnabled() {
+		cfg.DetectedPlans = make(map[string]string)
+		for _, b := range []string{"claude", "codex", "agy"} {
+			cfg.DetectedPlans[b] = store.Read(b).DetectedPlan(time.Now())
+		}
+	}
+	return cfg
+}
+
 func refreshAndPoll(cfg config.Config, store *usagepkg.Store, paths preflight.Result) func() {
 	if cfg.AdaptiveEnabled() {
 		store.RefreshAll(context.Background(), paths.ClaudePath, paths.CodexPath, paths.AgyPath, false)
@@ -277,7 +300,8 @@ func runClaudeWithHandoff(claudePath string, cfg config.Config, commit commitcmd
 	marker := filepath.Join(dir, "rate-limit.json")
 	defer func() { _ = os.Remove(marker); _ = os.Remove(dir) }()
 	ctx, cancel := context.WithCancel(context.Background())
-	configured, _ := cfg.GatePremium("claude", cfg.Orchestrator)
+	optimized, _ := cfg.OptimizedModel("orchestrator", "claude", "")
+	configured, _ := cfg.GatePremium("claude", optimized)
 	model := effectiveClaudeModel(configured.Model, args)
 	limited := func(event launch.Handoff) bool {
 		return shouldHandoff(event, store.Read("claude"), model, time.Now())
@@ -325,9 +349,13 @@ func runClaudeWithHandoff(claudePath string, cfg config.Config, commit commitcmd
 	paths.CodexAuthFailed = !preflight.CheckCodexLogin(paths.CodexPath, os.Stderr)
 	cx := store.Refresh(context.Background(), "codex", paths.CodexPath, false)
 	ag := store.Refresh(context.Background(), "agy", paths.AgyPath, false)
-	agyModel := cfg.OrchestratorAgy
+	cfg = withDetectedPlans(cfg, store)
+	agyModel, _ := cfg.OptimizedModel("orchestrator", "agy", ag.DetectedPlan(time.Now()))
 	if paths.AgyPath != "" && !ag.Unavailable {
 		agyModel, _ = launch.AgyCatalog(paths.AgyPath).Select(agyModel, true)
+		if agyModel.Model == "" {
+			paths.AgyPath = ""
+		}
 	}
 	backend, reason := handoffBackend(paths, cx, ag, agyModel.Model, time.Now())
 	fmt.Fprintln(os.Stderr, "furu: handoff:", reason)
@@ -429,7 +457,8 @@ func claudeUnavailableReason(result preflight.Result, claude usagepkg.Snapshot, 
 }
 
 func orchestratorFallback(result preflight.Result, claude, codex, agy usagepkg.Snapshot, cfg config.Config, args []string, now time.Time) (backend, reason string, fallbackArgs []string, err error) {
-	configured, _ := cfg.GatePremium("claude", cfg.Orchestrator)
+	optimized, _ := cfg.OptimizedModel("orchestrator", "claude", claude.DetectedPlan(now))
+	configured, _ := cfg.GatePremium("claude", optimized)
 	reason = claudeUnavailableReason(result, claude, configured.Model, args, now)
 	if reason == "" {
 		return "claude", "Claude は利用可能", nil, nil
@@ -441,8 +470,8 @@ func orchestratorFallback(result preflight.Result, claude, codex, agy usagepkg.S
 		backend, comparison = handoffBackend(result, codex, agy, cfg.OrchestratorAgy.Model, now)
 	} else {
 		backend, comparison = usagepkg.ChooseAlternative(
-			usagepkg.Candidate{Snapshot: codex, Unavailable: result.CodexPath == "" || result.CodexAuthFailed},
-			usagepkg.Candidate{Snapshot: agy, Model: cfg.OrchestratorAgy.Model, Unavailable: result.AgyPath == ""}, now)
+			usagepkg.Candidate{Snapshot: codex, Capacity: codex.Capacity(cfg, "codex", now), Unavailable: result.CodexPath == "" || result.CodexAuthFailed},
+			usagepkg.Candidate{Snapshot: agy, Capacity: agy.ModelCapacity(cfg, "agy", cfg.OrchestratorAgy.Model, now), Model: cfg.OrchestratorAgy.Model, Unavailable: result.AgyPath == ""}, now)
 	}
 	reason += "。" + comparison
 	switch backend {

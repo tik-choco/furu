@@ -67,8 +67,13 @@ func CheckAgyLogin(path string, stderr io.Writer) {
 	if path == "" {
 		return
 	}
-	c := checker{stderr: stderr}
 	snap := usage.ProbeAgy(context.Background(), path, cli.Command)
+	ReportAgyLogin(snap, stderr)
+}
+
+// ReportAgyLogin reuses an already queried usage snapshot (e.g. doctor).
+func ReportAgyLogin(snap usage.Snapshot, stderr io.Writer) {
+	c := checker{stderr: stderr}
 	switch {
 	case snap.Unavailable:
 		c.log("agy: %s", snap.Error)

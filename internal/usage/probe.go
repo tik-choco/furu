@@ -14,22 +14,62 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata"
+
+	"github.com/tik-choco/furu/internal/config"
 )
 
 type commandFunc func(context.Context, string, ...string) (*exec.Cmd, error)
 
 func fetchClaude(ctx context.Context, path string, command commandFunc) (Snapshot, error) {
+	plan := fetchClaudePlan(ctx, path, command)
+	observed := time.Now()
+	withPlan := func(s Snapshot, err error) (Snapshot, error) {
+		s.Plan, s.PlanSource, s.PlanObservedAt = plan, "claude auth status", &observed
+		return s, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	cmd, err := command(ctx, path, "-p", "/usage", "--output-format", "json", "--no-session-persistence", "--safe-mode")
 	if err != nil {
-		return Snapshot{}, err
+		return withPlan(Snapshot{}, err)
 	}
 	data, err := cmd.Output()
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("Claude /usage failed: %w", err)
+		return withPlan(Snapshot{}, fmt.Errorf("Claude /usage failed: %w", err))
 	}
-	return parseClaude(data, time.Now())
+	return withPlan(parseClaude(data, time.Now()))
+}
+
+func fetchClaudePlan(ctx context.Context, path string, command commandFunc) string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd, err := command(ctx, path, "auth", "status")
+	if err != nil {
+		return ""
+	}
+	data, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return parseClaudePlan(data)
+}
+
+func parseClaudePlan(data []byte) string {
+	var auth struct {
+		LoggedIn         bool   `json:"loggedIn"`
+		SubscriptionType string `json:"subscriptionType"`
+		PlanTier         string `json:"planTier"`
+	}
+	if json.Unmarshal(data, &auth) != nil || !auth.LoggedIn {
+		return ""
+	}
+	if plan := config.NormalizePlan("claude", auth.PlanTier); plan != "" && plan != "max" && plan != "team" {
+		return plan
+	}
+	if plan := config.NormalizePlan("claude", auth.SubscriptionType); plan != "" {
+		return plan
+	}
+	return config.NormalizePlan("claude", auth.PlanTier)
 }
 
 var claudeWindow = regexp.MustCompile(`(?mi)^Current (session|week(?: \([^)]+\))?):\s*([0-9]+(?:\.[0-9]+)?)% used(?:\s*·\s*resets ([^\r\n]+))?`)
@@ -106,15 +146,19 @@ type codexWindow struct {
 	Resets  int64    `json:"resetsAt"`
 }
 type codexLimit struct {
-	ID        string       `json:"limitId"`
-	Model     string       `json:"normalModelSlug"`
-	Primary   *codexWindow `json:"primary"`
-	Secondary *codexWindow `json:"secondary"`
+	ID             string       `json:"limitId"`
+	Model          string       `json:"normalModelSlug"`
+	Primary        *codexWindow `json:"primary"`
+	Secondary      *codexWindow `json:"secondary"`
+	PlanType       string       `json:"planType"`
+	LegacyPlanType string       `json:"plan_type"`
 }
 type codexLimits struct {
 	OrdinaryAllowed *bool                 `json:"ordinaryUsageAllowed"`
 	RateLimits      codexLimit            `json:"rateLimits"`
 	ByID            map[string]codexLimit `json:"rateLimitsByLimitId"`
+	PlanType        string                `json:"planType"`
+	LegacyPlanType  string                `json:"plan_type"`
 }
 
 func parseCodex(data []byte, now time.Time) (Snapshot, error) {
@@ -123,6 +167,13 @@ func parseCodex(data []byte, now time.Time) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	s := Snapshot{ObservedAt: now, Source: "codex app-server", OrdinaryAllowed: response.OrdinaryAllowed}
+	ordinary := response.ByID["codex"]
+	for _, p := range []string{response.RateLimits.PlanType, response.RateLimits.LegacyPlanType, ordinary.PlanType, ordinary.LegacyPlanType, response.PlanType, response.LegacyPlanType} {
+		if plan := config.NormalizePlan("codex", p); plan != "" {
+			s.Plan, s.PlanSource = plan, "codex rateLimits"
+			break
+		}
+	}
 	limits := response.ByID
 	if len(limits) == 0 {
 		limits = map[string]codexLimit{"codex": response.RateLimits}
@@ -155,7 +206,7 @@ func parseCodex(data []byte, now time.Time) (Snapshot, error) {
 		}
 	}
 	if len(s.Windows) == 0 && s.OrdinaryAllowed == nil {
-		return Snapshot{}, errors.New("Codex returned no recognized usage windows")
+		return s, errors.New("Codex returned no recognized usage windows")
 	}
 	return s, nil
 }
@@ -223,10 +274,30 @@ func fetchCodex(ctx context.Context, path string, command commandFunc) (Snapshot
 		return Snapshot{}, err
 	}
 	data, err := read(2)
-	if err != nil {
-		return Snapshot{}, err
+	snap := Snapshot{ObservedAt: time.Now()}
+	if err == nil {
+		snap, err = parseCodex(data, time.Now())
 	}
-	return parseCodex(data, time.Now())
+	// Recent App Servers already include planType in the rate limit response.
+	// Older versions may expose it only through account/read; do not request
+	// a token refresh or retain the email or any other account fields.
+	if snap.Plan == "" && ctx.Err() == nil {
+		if enc.Encode(map[string]any{"method": "account/read", "id": 3, "params": map[string]bool{"refreshToken": false}}) == nil {
+			if account, accountErr := read(3); accountErr == nil {
+				var response struct {
+					Account struct {
+						PlanType string `json:"planType"`
+					} `json:"account"`
+				}
+				if json.Unmarshal(account, &response) == nil {
+					if plan := config.NormalizePlan("codex", response.Account.PlanType); plan != "" {
+						snap.Plan, snap.PlanSource = plan, "codex account/read"
+					}
+				}
+			}
+		}
+	}
+	return snap, err
 }
 
 // StatusLine ingests the documented Claude status-line payload without saving

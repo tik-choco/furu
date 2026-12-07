@@ -43,6 +43,19 @@ func TestAgySelection(t *testing.T) {
 	}
 }
 
+func TestAgyCatalogDoesNotSelectMissingFallback(t *testing.T) {
+	c := AgyCatalog{IDs: []string{"gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"}}
+	for _, orchestrator := range []bool{false, true} {
+		got, note := c.Select(config.Model{Model: "gemini-carbon", Effort: "high"}, orchestrator)
+		if got.Model != "gemini-4-hydrogen-medium" || note == "" {
+			t.Fatal(got, note)
+		}
+	}
+	if got, note := (AgyCatalog{IDs: []string{"other-model"}}).Select(config.Model{Model: "gemini-carbon", Effort: "high"}, false); got.Model != "" || note == "" {
+		t.Fatal(got, note)
+	}
+}
+
 func TestAgyCatalog(t *testing.T) {
 	c, err := parseAgyCatalog([]byte("Fetching available models...\r\n" +
 		"gemini-4-neon-high\tGemini 4 Neon (High)\r\n" +

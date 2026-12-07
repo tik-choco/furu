@@ -13,6 +13,23 @@ import (
 
 const guruPromptHint = "commit のみは --no-push、ステージ済みの変更だけなら -s を付ける。"
 
+func TestPlanAwareOrchestratorArgs(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DetectedPlans = map[string]string{"claude": "pro", "codex": "plus"}
+	args := Args(cfg, commitcmd.Result{}, "furu", nil)
+	if !slices.Equal(args[:4], []string{"--model", "opus", "--effort", "medium"}) || !strings.Contains(args[5], "小容量プラン") {
+		t.Fatal(args)
+	}
+	user := []string{"--model=opus", "--effort=high"}
+	args = Args(cfg, commitcmd.Result{}, "furu", user)
+	if !slices.Equal(args[len(args)-len(user):], user) || args[0] != "--append-system-prompt" {
+		t.Fatal(args)
+	}
+	if args := CodexArgs(cfg, commitcmd.Result{}, "furu", nil); !strings.Contains(args[1], `codex\u0020plus`) {
+		t.Fatal(args)
+	}
+}
+
 func TestPremiumOrchestratorArgs(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Orchestrator = config.Model{Model: "claude-FABLE-5-2", Effort: "xhigh"}

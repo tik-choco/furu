@@ -3,7 +3,9 @@ package launch
 import (
 	"strings"
 
+	"fmt"
 	"github.com/tik-choco/furu/internal/commitcmd"
+	"github.com/tik-choco/furu/internal/config"
 )
 
 const basePrompt = `# furu harness
@@ -39,6 +41,18 @@ func orchestratorPrompt(commit commitcmd.Result) string {
 	git += "- commit の author はこの PC の git user のままにする。Co-Authored-By などの Claude の署名行は付けない。\n" +
 		"- commit / push はユーザーに頼まれたときだけ行う。\n"
 	return basePrompt + "\n" + git
+}
+
+func planGuidance(cfg config.Config, backend string) string {
+	plan, _, capacity := cfg.Plan(backend, "")
+	if plan == "" {
+		return ""
+	}
+	text := fmt.Sprintf("\n- 契約プラン: %s %s（相対容量 %g）。委譲先は容量と使用率を考慮して furu が選択する。", backend, plan, capacity)
+	if config.LowPlan(backend, plan) {
+		text += " 小容量プランのため、直接の調査・実装・テストは特に抑える。"
+	}
+	return text + "\n"
 }
 
 func codexOrchestratorPrompt(commit commitcmd.Result) string {

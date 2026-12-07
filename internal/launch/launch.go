@@ -56,12 +56,13 @@ type mcpServer struct {
 
 func Args(cfg config.Config, commit commitcmd.Result, executable string, userArgs []string, handoffMarker ...string) []string {
 	var args []string
+	optimized, _ := cfg.OptimizedModel("orchestrator", "claude", "")
 	if !hasFlag(userArgs, "--model") {
-		model, _ := cfg.GatePremium("claude", cfg.Orchestrator)
+		model, _ := cfg.GatePremium("claude", optimized)
 		args = append(args, "--model", model.Model)
 	}
 	if !hasFlag(userArgs, "--effort") {
-		args = append(args, "--effort", cfg.Orchestrator.Effort)
+		args = append(args, "--effort", optimized.Effort)
 	}
 
 	var s settings
@@ -93,7 +94,7 @@ func Args(cfg config.Config, commit commitcmd.Result, executable string, userArg
 			"furu": {Type: "stdio", Command: executable, Args: []string{"mcp"}, AlwaysLoad: true},
 		},
 	})
-	args = append(args, "--append-system-prompt", orchestratorPrompt(commit),
+	args = append(args, "--append-system-prompt", orchestratorPrompt(commit)+planGuidance(cfg, "claude"),
 		"--settings", string(settingsJSON), "--mcp-config", string(mcpJSON))
 	return append(args, userArgs...)
 }
@@ -150,7 +151,11 @@ func Run(claudePath string, cfg config.Config, commit commitcmd.Result, userArgs
 		return 1, fmt.Errorf("interactive Claude requires claude.exe on PATH (found %s)", claudePath)
 	}
 	if !hasFlag(userArgs, "--model") {
-		if _, note := cfg.GatePremium("claude", cfg.Orchestrator); note != "" {
+		optimized, planNote := cfg.OptimizedModel("orchestrator", "claude", "")
+		if planNote != "" {
+			fmt.Fprintln(os.Stderr, "furu:", planNote)
+		}
+		if _, note := cfg.GatePremium("claude", optimized); note != "" {
 			fmt.Fprintln(os.Stderr, "furu: warning:", note)
 		}
 	}
@@ -174,7 +179,7 @@ func Run(claudePath string, cfg config.Config, commit commitcmd.Result, userArgs
 func CodexArgs(cfg config.Config, commit commitcmd.Result, executable string, userArgs []string) []string {
 	env, _ := json.Marshal(mcpEnvVars)
 	args := []string{
-		"-c", "developer_instructions=" + tomlQuoted(codexOrchestratorPrompt(commit)),
+		"-c", "developer_instructions=" + tomlQuoted(codexOrchestratorPrompt(commit)+planGuidance(cfg, "codex")),
 		"-c", "mcp_servers.furu.command=" + tomlQuoted(executable),
 		"-c", `mcp_servers.furu.args=["mcp"]`,
 		"-c", `mcp_servers.furu.enabled=true`,

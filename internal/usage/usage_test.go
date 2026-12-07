@@ -152,6 +152,9 @@ func TestStatusLineRefreshesModelSpecificUsage(t *testing.T) {
 	}
 	probes := 0
 	store.command = func(ctx context.Context, path string, args ...string) (*exec.Cmd, error) {
+		if path == "claude" && args[0] == "auth" {
+			return nil, errors.New("auth unavailable")
+		}
 		probes++
 		if path != "claude" || args[1] != "/usage" {
 			t.Fatalf("unexpected command: %s %v", path, args)
@@ -206,7 +209,7 @@ func TestFailedClaudeProbePreservesFreshWindows(t *testing.T) {
 		t.Fatal("failed probe lost or extended still-valid usage", got)
 	}
 	store.Refresh(context.Background(), "claude", "claude", false)
-	if probes != 1 {
+	if probes != 2 {
 		t.Fatal("failed probes should be throttled", probes)
 	}
 }
@@ -286,7 +289,7 @@ func TestCodexRPC(t *testing.T) {
 		return c, nil
 	}
 	s, err := fetchCodex(context.Background(), "codex", cmd)
-	if err != nil || len(s.Windows) != 1 || s.Windows[0].Used != 20 {
+	if err != nil || len(s.Windows) != 1 || s.Windows[0].Used != 20 || s.Plan != "prolite" || s.PlanSource != "codex account/read" {
 		t.Fatal(s, err)
 	}
 }
@@ -297,7 +300,7 @@ func TestRPCChild(t *testing.T) {
 	}
 	dec := json.NewDecoder(os.Stdin)
 	enc := json.NewEncoder(os.Stdout)
-	for _, method := range []string{"initialize", "initialized", "account/rateLimits/read"} {
+	for _, method := range []string{"initialize", "initialized", "account/rateLimits/read", "account/read"} {
 		var req struct {
 			Method string `json:"method"`
 			ID     int    `json:"id"`
@@ -311,6 +314,8 @@ func TestRPCChild(t *testing.T) {
 		case "account/rateLimits/read":
 			_ = enc.Encode(map[string]any{"method": "account/updated"})
 			_ = enc.Encode(map[string]any{"id": req.ID, "result": map[string]any{"rateLimits": map[string]any{"primary": map[string]any{"usedPercent": 20, "windowDurationMins": 300}}}})
+		case "account/read":
+			_ = enc.Encode(map[string]any{"id": req.ID, "result": map[string]any{"account": map[string]string{"type": "chatgpt", "planType": "prolite"}}})
 		}
 	}
 	os.Exit(0)

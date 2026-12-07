@@ -116,6 +116,15 @@ func (c AgyCatalog) Select(model config.Model, orchestrator bool) (config.Model,
 		(model.Effort != "" && slices.Contains(c.IDs, model.Model+"-"+model.Effort)) {
 		return model, ""
 	}
+	// Keep the requested family if only its effort is unavailable.
+	if efforts, ok := c.Efforts(model.Model); ok && !IsAgyFamily(model.Model) {
+		model.Effort = closestEffort(model.Effort, efforts)
+		base, _ := SplitAgyModel(model.Model)
+		model.Model = base + "-" + model.Effort
+		if slices.Contains(c.IDs, model.Model) {
+			return model, fmt.Sprintf("agy effort %q unavailable for %s; using %s", requestedEffort, original, model.Model)
+		}
+	}
 	if orchestrator {
 		model = config.Model{Model: config.Defaults().OrchestratorAgy.Model}
 	} else {
@@ -143,7 +152,48 @@ func (c AgyCatalog) Select(model config.Model, orchestrator bool) (config.Model,
 			}
 		}
 	}
+	// Neon may itself be unavailable (for example on free accounts). Only
+	// return a cataloged alternative. Hydrogen is the baseline model.
+	if !slices.Contains(c.IDs, model.Model) {
+		if base, ok := c.Resolve("gemini-hydrogen"); ok {
+			model.Model = base
+			if efforts, ok := c.Efforts(base); ok {
+				model.Effort = closestEffort(model.Effort, efforts)
+				model.Model = base + "-" + model.Effort
+			}
+		}
+	}
+	if !slices.Contains(c.IDs, model.Model) {
+		return config.Model{}, fmt.Sprintf("agy model %q is not in the catalog and no supported fallback is available", original)
+	}
 	return model, fmt.Sprintf("agy model %q is not in the catalog (requested effort %q); using %s (effort=%s)", original, requestedEffort, model.Model, model.Effort)
+}
+
+// DownshiftAgy prefers Neon for paid-model rejection, then Hydrogen when
+// Neon itself was rejected. An unknown catalog is insufficient for a retry.
+func (c AgyCatalog) DownshiftAgy(m config.Model) (config.Model, bool) {
+	if len(c.IDs) == 0 {
+		return m, false
+	}
+	base, _ := SplitAgyModel(m.Model)
+	var alternatives []string
+	switch {
+	case strings.Contains(base, "hydrogen"):
+		return m, false
+	case strings.Contains(base, "neon"):
+		alternatives = []string{"gemini-hydrogen"}
+	default:
+		alternatives = []string{"gemini-neon", "gemini-hydrogen"}
+	}
+	for _, family := range alternatives {
+		if resolved, ok := c.Resolve(family); ok {
+			next, _ := c.Select(config.Model{Model: resolved, Effort: m.Effort}, false)
+			if next.Model != "" && next.Model != m.Model {
+				return next, true
+			}
+		}
+	}
+	return m, false
 }
 
 func parseAgyCatalog(data []byte) (AgyCatalog, error) {

@@ -18,6 +18,7 @@ import (
 
 	"github.com/tik-choco/furu/internal/atomicfile"
 	"github.com/tik-choco/furu/internal/cli"
+	"github.com/tik-choco/furu/internal/config"
 )
 
 const RefreshInterval = 2 * time.Minute
@@ -40,6 +41,34 @@ type Snapshot struct {
 	OrdinaryAllowed *bool      `json:"ordinary_allowed,omitempty"`
 	Unavailable     bool       `json:"unavailable,omitempty"`
 	Error           string     `json:"error,omitempty"`
+	Plan            string     `json:"plan,omitempty"`
+	PlanSource      string     `json:"plan_source,omitempty"`
+	PlanObservedAt  *time.Time `json:"plan_observed_at,omitempty"`
+}
+
+func (s Snapshot) DetectedPlan(now time.Time) string {
+	observed := s.ObservedAt
+	if s.PlanObservedAt != nil {
+		observed = *s.PlanObservedAt
+	}
+	if observed.IsZero() || now.Sub(observed) > MaxAge {
+		return ""
+	}
+	return s.Plan
+}
+
+func (s Snapshot) Capacity(cfg config.Config, backend string, now time.Time) float64 {
+	_, _, weight := cfg.Plan(backend, s.DetectedPlan(now))
+	return weight
+}
+
+func (s Snapshot) ModelCapacity(cfg config.Config, backend, model string, now time.Time) float64 {
+	// Google's published Ultra multipliers concern the shared Gemini quota;
+	// the partner-model bucket is separate and its multiplier is unspecified.
+	if backend == "agy" && agyGroup(model) == agyThirdPartyGroup && cfg.Capacity[backend] <= 0 {
+		return 1
+	}
+	return s.Capacity(cfg, backend, now)
 }
 
 func (s Snapshot) windowFresh(w Window, now time.Time) bool {
@@ -83,10 +112,15 @@ type Store struct {
 	dir                      string
 	command                  func(context.Context, string, ...string) (*exec.Cmd, error)
 	claudeMu, codexMu, agyMu sync.Mutex
+	cfg                      config.Config
 }
 
-func New(configPath string) *Store {
-	return &Store{dir: filepath.Join(filepath.Dir(configPath), "usage"), command: cli.Command}
+func New(configPath string, cfg ...config.Config) *Store {
+	s := &Store{dir: filepath.Join(filepath.Dir(configPath), "usage"), command: cli.Command}
+	if len(cfg) != 0 {
+		s.cfg = cfg[0]
+	}
+	return s
 }
 
 func (s *Store) path(backend string) string {
@@ -94,7 +128,7 @@ func (s *Store) path(backend string) string {
 		return filepath.Join(s.dir, backend+"-"+cli.AgyProfileKey()+".json")
 	}
 	key := "CODEX_HOME"
-	if backend == "claude" || backend == "claude-statusline" {
+	if backend == "claude" || backend == "claude-statusline" || backend == "claude-plan" {
 		key = "CLAUDE_CONFIG_DIR"
 	}
 	if dir := cli.ProfileDir(key); dir != "" {
@@ -106,12 +140,34 @@ func (s *Store) path(backend string) string {
 
 func (s *Store) Read(backend string) Snapshot {
 	probe := s.read(backend)
+	if backend == "claude" {
+		// auth status works inside a Claude session, where /usage would
+		// require an unsupported nested session. Keep that observation in a
+		// separate file so it cannot replace the parent's usage windows.
+		plan := s.read("claude-plan")
+		observed := probe.ObservedAt
+		if probe.PlanObservedAt != nil {
+			observed = *probe.PlanObservedAt
+		}
+		if plan.ObservedAt.After(observed) || (probe.Plan == "" && !plan.ObservedAt.IsZero() && probe.PlanObservedAt == nil) {
+			probe.Plan, probe.PlanSource, probe.PlanObservedAt = plan.Plan, plan.PlanSource, &plan.ObservedAt
+		}
+	}
 	if backend != "claude" && backend != "agy" {
 		return probe
 	}
 	line := s.read(backend + "-statusline")
 	preferLine := line.ObservedAt.After(probe.ObservedAt) || (probe.Error != "" && (backend == "claude" || !probe.Unavailable))
 	if !line.ObservedAt.IsZero() && preferLine && line.Error == "" && time.Since(line.ObservedAt) < MaxAge {
+		// A newer status-line usage sample must not erase or refresh an
+		// older plan observation from the official auth/usage probe.
+		if line.Plan == "" && probe.DetectedPlan(time.Now()) != "" {
+			line.Plan, line.PlanSource = probe.Plan, probe.PlanSource
+			line.PlanObservedAt = probe.PlanObservedAt
+			if line.PlanObservedAt == nil {
+				line.PlanObservedAt = &probe.ObservedAt
+			}
+		}
 		// A status-line payload can omit windows. Keep only missing
 		// observations from a still-recent usage response.
 		if probe.Error == "" && time.Since(probe.ObservedAt) < MaxAge {
@@ -165,6 +221,30 @@ func (s *Store) Refresh(ctx context.Context, backend, path string, force bool) S
 	// Claude Code disallows nested sessions. Its status-line and the launching
 	// furu process can supply usage without starting a nested Claude process.
 	if backend == "claude" && os.Getenv("CLAUDECODE") != "" {
+		// auth status is a local subcommand and does not start a model turn.
+		// Probe it even when we must leave /usage to the parent process.
+		observed := s.read("claude-plan").ObservedAt
+		// A recent usage probe already had the opportunity to query auth.
+		// Do not add another call on every delegate, including old caches
+		// that have not yet been upgraded with a plan field.
+		if probe := s.read("claude"); probe.ObservedAt.After(observed) {
+			observed = probe.ObservedAt
+		}
+		if previous.PlanObservedAt != nil && previous.PlanObservedAt.After(observed) {
+			observed = *previous.PlanObservedAt
+		}
+		if previous.Plan != "" && previous.PlanObservedAt == nil && previous.ObservedAt.After(observed) {
+			observed = previous.ObservedAt
+		}
+		if path != "" && (force || observed.IsZero() || time.Since(observed) >= RefreshInterval) {
+			plan := fetchClaudePlan(ctx, path, s.command)
+			if ctx.Err() != nil {
+				return previous
+			}
+			observed = time.Now()
+			_ = s.Save("claude-plan", Snapshot{ObservedAt: observed, Plan: plan, PlanSource: "claude auth status"})
+			previous.Plan, previous.PlanSource, previous.PlanObservedAt = plan, "claude auth status", &observed
+		}
 		return previous
 	}
 	lastProbe := s.read(backend)
@@ -212,10 +292,11 @@ func (s *Store) Refresh(ctx context.Context, backend, path string, force bool) S
 		attempted := time.Now()
 		if backend == "claude" && current.Error == "" && !current.ObservedAt.IsZero() && attempted.Sub(current.ObservedAt) <= MaxAge {
 			// Keep still-valid /usage windows without extending their lifetime.
+			current.Plan, current.PlanSource, current.PlanObservedAt = snap.Plan, snap.PlanSource, snap.PlanObservedAt
 			snap = current
 			snap.LastAttemptAt = &attempted
 		} else {
-			snap = Snapshot{ObservedAt: attempted, Source: "probe", Error: err.Error(), Unavailable: errors.Is(err, errAgyUnavailable)}
+			snap.ObservedAt, snap.Source, snap.Error, snap.Unavailable = attempted, "probe", err.Error(), errors.Is(err, errAgyUnavailable)
 		}
 	}
 	if saveErr := s.Save(backend, snap); saveErr != nil {
@@ -224,7 +305,7 @@ func (s *Store) Refresh(ctx context.Context, backend, path string, force bool) S
 	if err != nil {
 		return s.Read(backend)
 	}
-	return snap
+	return s.Read(backend)
 }
 
 func (s *Store) RefreshBoth(ctx context.Context, claude, codex string, force bool) (cl, cx Snapshot) {
@@ -268,17 +349,23 @@ type Candidate struct {
 	Snapshot    Snapshot
 	Model       string
 	Unavailable bool
+	Capacity    float64
 }
 
 type candidateState struct {
 	used            float64
+	capacity        float64
 	known, eligible bool
 	exclusion       string
 }
 
 func evaluate(name string, c Candidate, now time.Time) candidateState {
 	used, known, blocked := c.Snapshot.Pressure(c.Model, now)
-	s := candidateState{used: used, known: known, eligible: true}
+	capacity := c.Capacity
+	if capacity <= 0 {
+		capacity = c.Snapshot.ModelCapacity(config.Config{}, name, c.Model, now)
+	}
+	s := candidateState{used: used, known: known, eligible: true, capacity: capacity}
 	if c.Unavailable || (c.Snapshot.Unavailable && now.Sub(c.Snapshot.ObservedAt) <= MaxAge) {
 		s.eligible, s.exclusion = false, name+" unavailable"
 	} else if blocked {
@@ -307,8 +394,9 @@ func balance(cx, ag candidateState) (string, string) {
 		return "codex", "usage unknown; default to Codex"
 	}
 	const agyPenalty = 15.0
-	comparison := fmt.Sprintf("Codex score %.1f (%.1f%% used), agy score %.1f (%.1f%% used + %.0f preference penalty)", cx.used, cx.used, ag.used+agyPenalty, ag.used, agyPenalty)
-	if ag.used+agyPenalty < cx.used {
+	cxScore, agScore := 100-(100-cx.used)*cx.capacity, 100-(100-ag.used)*ag.capacity+agyPenalty
+	comparison := fmt.Sprintf("Codex score %.1f (%.1f%% used, capacity %.2g), agy score %.1f (%.1f%% used, capacity %.2g, +%.0f preference penalty)", cxScore, cx.used, cx.capacity, agScore, ag.used, ag.capacity, agyPenalty)
+	if agScore < cxScore {
 		return "agy", comparison
 	}
 	return "codex", comparison
@@ -341,7 +429,7 @@ func Decide(claude, codex, agy Candidate, now time.Time) (backend, reason string
 	// and Claude has sufficient headroom compared with each.
 	if cl.eligible && cl.known && cl.used <= 60 {
 		spare := func(c candidateState) bool {
-			return !c.eligible || (c.known && c.used >= 90 && c.used-cl.used >= 25)
+			return !c.eligible || (c.known && c.used >= 90 && (100-cl.used)*cl.capacity-(100-c.used)*c.capacity >= 25)
 		}
 		if spare(cx) && spare(ag) {
 			return "claude", withExclusions(fmt.Sprintf("other eligible workers near their limits; Claude has spare capacity (%.1f%% used)", cl.used))
@@ -386,6 +474,26 @@ func (s *Store) Summary(now time.Time) string {
 				parts = append(parts, "unknown")
 			}
 		}
+		plan, source, capacity := s.cfg.Plan(backend, snap.DetectedPlan(now))
+		if plan == "" {
+			plan = "unknown"
+		}
+		if source == "detected" && snap.PlanSource != "" {
+			source = snap.PlanSource
+		}
+		if source == "config" {
+			if detected := snap.DetectedPlan(now); detected != "" && detected != plan {
+				source += "; detected=" + detected
+			}
+		}
+		label := "plan=" + plan
+		if source != "unknown" {
+			label += " (" + source + ")"
+		}
+		parts = append(parts, fmt.Sprintf("%s, capacity=%g", label, capacity))
+		if s.cfg.Capacity[backend] > 0 {
+			parts[len(parts)-1] += " (config)"
+		}
 		lines = append(lines, backend+": "+strings.Join(parts, ", "))
 	}
 	return strings.Join(lines, "\n")
@@ -395,6 +503,9 @@ func (s *Store) Guidance(now time.Time) string {
 	strategy := "切り出せる調査・実装・テストは mcp__furu__delegate を backend=auto で早めに委譲する。Claude の利用枠は計画・レビュー・統合のため温存し、Codex・agy・Claude worker の選択は利用枠に応じて furu に任せる。"
 	if used, known, _ := s.Read("claude").Pressure("", now); known && used >= 70 {
 		strategy = "Claude の利用枠が少ないため、直接調査・実装・テストを特に抑える。" + strategy
+	}
+	if plan, _, _ := s.cfg.Plan("claude", s.Read("claude").DetectedPlan(now)); config.LowPlan("claude", plan) {
+		strategy = "Claude は小容量プランのため、簡単な直接作業も特に抑える。" + strategy
 	}
 	return "furu 利用枠（使用率。unknown は不明）:\n" + s.Summary(now) + "\n" + strategy
 }

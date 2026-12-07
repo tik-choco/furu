@@ -66,7 +66,7 @@ func prepareAgy(dir, executable, cwd string, cfg config.Config, commit commitcmd
 	if err := writeJSON(filepath.Join(plugin, "mcp_config.json"), mcp); err != nil {
 		return nil, err
 	}
-	agent := "---\nname: " + agyAgent + "\ndescription: Furu orchestrator\nmainAgent: true\nsubagent: false\ninheritMcp: true\n---\n# System Prompt\n" + agyOrchestratorPrompt(commit) + "\n"
+	agent := "---\nname: " + agyAgent + "\ndescription: Furu orchestrator\nmainAgent: true\nsubagent: false\ninheritMcp: true\n---\n# System Prompt\n" + agyOrchestratorPrompt(commit) + planGuidance(cfg, "agy") + "\n"
 	if err := os.WriteFile(filepath.Join(agentDir, agyAgent+".md"), []byte(agent), 0600); err != nil {
 		return nil, err
 	}
@@ -144,6 +144,9 @@ func RunAgy(agyPath string, cfg config.Config, commit commitcmd.Result, userArgs
 	if note != "" {
 		fmt.Fprintln(os.Stderr, "furu: warning:", note)
 	}
+	if model.Model == "" && !hasFlag(userArgs, "--model") {
+		return 1, fmt.Errorf("agy: %s", note)
+	}
 	dir, err := os.MkdirTemp("", "furu-agy-")
 	if err != nil {
 		return 1, err
@@ -168,7 +171,9 @@ func configuredAgyModel(cfg config.Config, args []string, catalog func() models.
 	if hasFlag(args, "--model") {
 		return cfg.OrchestratorAgy, ""
 	}
-	return catalog().Select(cfg.OrchestratorAgy, true)
+	model, note := cfg.OptimizedModel("orchestrator", "agy", "")
+	model, fallback := catalog().Select(model, true)
+	return model, strings.Trim(strings.Join([]string{note, fallback}, "; "), "; ")
 }
 
 // AgyCatalog shares the profile-scoped cache with workers/model commands.

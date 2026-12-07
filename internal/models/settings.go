@@ -24,6 +24,9 @@ func (c Catalog) Efforts(backend, value string) ([]string, bool) {
 	entry, ok := c.Find(value)
 	if IsFamily(value) {
 		entry, ok = c.Resolve(value)
+		if !ok && value == "terra" {
+			entry, ok = c.Resolve("sol")
+		}
 	}
 	return entry.Efforts, ok
 }
@@ -31,6 +34,13 @@ func (c Catalog) Efforts(backend, value string) ([]string, bool) {
 func (c Catalog) Label(backend, value string) string {
 	if backend != "codex" || !IsFamily(value) {
 		return value
+	}
+	if value == "terra" {
+		if _, ok := c.Resolve(value); !ok {
+			if sol, ok := c.Resolve("sol"); ok {
+				return value + " → " + sol.Slug + " (fallback)"
+			}
+		}
 	}
 	return value + " → " + c.resolvedSlug(value)
 }
