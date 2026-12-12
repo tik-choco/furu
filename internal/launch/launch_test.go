@@ -33,14 +33,15 @@ func TestPlanAwareOrchestratorArgs(t *testing.T) {
 func TestPremiumOrchestratorArgs(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Orchestrator = config.Model{Model: "claude-FABLE-5-2", Effort: "xhigh"}
-	for _, allow := range []bool{false, true} {
-		cfg.AllowPremiumModels = &allow
-		want := "opus"
-		if allow {
-			want = cfg.Orchestrator.Model
+	for _, tc := range []struct{ policy, want string }{
+		{`["astra"]`, "opus"},
+		{`["fable"]`, cfg.Orchestrator.Model},
+	} {
+		if err := json.Unmarshal([]byte(tc.policy), &cfg.AllowPremiumModels); err != nil {
+			t.Fatal(err)
 		}
 		args := Args(cfg, commitcmd.Result{}, "furu", nil)
-		if !slices.Equal(args[:4], []string{"--model", want, "--effort", "xhigh"}) {
+		if !slices.Equal(args[:4], []string{"--model", tc.want, "--effort", "xhigh"}) {
 			t.Fatal(args[:4])
 		}
 		for _, user := range [][]string{{"--model", "fable"}, {"--model=fable"}} {

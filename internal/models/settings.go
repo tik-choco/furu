@@ -82,17 +82,25 @@ func configuredModels(cfg config.Config) []row {
 
 // PremiumLabel describes the selection policy without changing saved settings.
 func PremiumLabel(cfg config.Config, catalog Catalog, backend, value string) string {
-	model := config.Model{Model: value}
-	effective, note := cfg.GatePremium(backend, model)
-	if note == "" && backend == "codex" && IsFamily(value) {
-		if resolved, ok := catalog.Resolve(value); ok {
-			effective, note = cfg.GatePremium(backend, config.Model{Model: resolved.Slug})
-		}
-	}
-	if note == "" {
+	_, alternative := catalog.BlockedPremium(cfg, backend, value)
+	if alternative == "" {
 		return ""
 	}
-	return " (premium: not allowed → " + effective.Model + ")"
+	return " (premium: not allowed → " + alternative + ")"
+}
+
+// BlockedPremium reports the family and fallback when the policy blocks a selection.
+func (c Catalog) BlockedPremium(cfg config.Config, backend, value string) (family, alternative string) {
+	family, alternative = config.PremiumAlternative(backend, value)
+	if family == "" && backend == "codex" && IsFamily(value) {
+		if resolved, ok := c.Resolve(value); ok {
+			family, alternative = config.PremiumAlternative(backend, resolved.Slug)
+		}
+	}
+	if cfg.PremiumAllowed(family) {
+		return "", ""
+	}
+	return family, alternative
 }
 
 func PrintPremiumWarnings(out io.Writer, cfg config.Config, catalog Catalog) {

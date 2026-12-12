@@ -75,7 +75,7 @@ Windows では `%AppData%\furu\config.json` に設定を置けます。実際の
 {
   "orchestrator": { "effort": "high" },
   "orchestrator_agy": { "model": "gemini-pro-orchestrator-neon" },
-  "allow_premium_models": false,
+  "allow_premium_models": ["astra"],
   "worker_timeout_minutes": 45,
   "tiers": {
     "normal": { "codex": { "effort": "medium" } }
@@ -175,7 +175,9 @@ Claude は `claude auth status` の `subscriptionType` / `planTier`、Codex は 
 
 既定では Codex の `terra`（simple）/ `sol`、Claude の `opus` / `sonnet` / `haiku`、agy の Gemini ファミリーを使い、各ファミリーの最新モデルに追従します。通常起動時に Codex のカタログを更新し、`furu model` や agy の起動時には agy のモデル一覧も取得します。取得に失敗した場合は前回のキャッシュを使います。固定したい場合はモデル ID を指定します。カタログが取得できている場合は、存在しないモデル ID をそのまま起動せず利用可能な候補へ差し替えるかエラーにします。agy の Orchestrator 既定値は Orchestrator (Neon)（`gemini-pro-orchestrator-neon`、effort 指定なし）です。
 
-`allow_premium_models` は既定で `false` です。Codex の Astra（ID に `astra` を含むモデル）と Claude の Fable（ID に `fable` を含むモデル）は、設定していても許可されていなければ worker 起動時にそれぞれ `sol` / `opus` に差し替えます（effort は維持）。Claude の Orchestrator 設定も同様ですが、起動引数の `--model` で明示的に指定したモデルはそのまま渡します。Codex Orchestrator は Codex の通常設定に従います。`furu model` / `furu config` で差し替え対象を確認でき、worker の結果ヘッダにも理由を表示します。使用する場合は `"allow_premium_models": true` を設定し、目的のモデルを明示的に指定してください。許可しても `very_hard` の Codex 既定値は `sol xhigh` のままです。
+`allow_premium_models` を省略するか `false` または `[]` にすると、プレミアムモデルの使用を許可しません。`true` は両方を許可します。`["astra"]`、`["fable"]`、`["astra", "fable"]` のように、許可するファミリーだけを指定できます。ファミリー名の大文字・小文字は区別しません。使用するモデルは `tiers` や `orchestrator` で指定します。
+
+Codex の Astra（ID に `astra` を含むモデル）と Claude の Fable（ID に `fable` を含むモデル）は、許可されていなければ worker 起動時にそれぞれ `sol` / `opus` に差し替えます（effort は維持）。Claude の Orchestrator 設定も同様で、起動引数の `--model` で指定したモデルはそのまま渡します。Codex Orchestrator は Codex の通常設定に従います。`furu model` / `furu config` で差し替え対象を確認でき、worker の結果ヘッダにも理由を表示します。`very_hard` の Codex 既定値は `sol xhigh` です。
 
 ```powershell
 furu model

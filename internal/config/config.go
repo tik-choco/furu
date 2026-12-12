@@ -34,7 +34,7 @@ type Config struct {
 	GitSync            *bool              `json:"git_sync,omitempty"`
 	AdaptiveDelegation *bool              `json:"adaptive_delegation,omitempty"`
 	UsageStatusLine    *bool              `json:"usage_statusline,omitempty"`
-	AllowPremiumModels *bool              `json:"allow_premium_models,omitempty"`
+	AllowPremiumModels *PremiumPolicy     `json:"allow_premium_models,omitempty"`
 	Plans              map[string]string  `json:"plans,omitempty"`
 	Capacity           map[string]float64 `json:"capacity,omitempty"`
 	DetectedPlans      map[string]string  `json:"-"` // launch-time observations only
@@ -87,26 +87,73 @@ func (c Config) GitSyncEnabled() bool {
 func (c Config) AdaptiveEnabled() bool   { return c.AdaptiveDelegation == nil || *c.AdaptiveDelegation }
 func (c Config) StatusLineEnabled() bool { return c.UsageStatusLine == nil || *c.UsageStatusLine }
 
-func (c Config) PremiumModelsAllowed() bool {
-	return c.AllowPremiumModels != nil && *c.AllowPremiumModels
+const (
+	premiumAstra = "astra"
+	premiumFable = "fable"
+)
+
+// PremiumPolicy stores a boolean or an explicit list of premium model families.
+// A nil families slice indicates the boolean form.
+type PremiumPolicy struct {
+	all      bool
+	families []string
 }
 
-// PremiumAlternative is the single case-insensitive premium model policy.
+func (p *PremiumPolicy) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case "true", "false":
+		*p = PremiumPolicy{all: string(data) == "true"}
+		return nil
+	}
+	var families []string
+	if err := json.Unmarshal(data, &families); err != nil || families == nil {
+		return fmt.Errorf("allow_premium_models must be a boolean or an array of family names (%s, %s)", premiumAstra, premiumFable)
+	}
+	for _, family := range families {
+		if !strings.EqualFold(family, premiumAstra) && !strings.EqualFold(family, premiumFable) {
+			return fmt.Errorf("allow_premium_models: unknown family %q (valid values: %s, %s)", family, premiumAstra, premiumFable)
+		}
+	}
+	*p = PremiumPolicy{families: families}
+	return nil
+}
+
+func (p PremiumPolicy) MarshalJSON() ([]byte, error) {
+	if p.families != nil {
+		return json.Marshal(p.families)
+	}
+	return json.Marshal(p.all)
+}
+
+func (c Config) PremiumAllowed(family string) bool {
+	policy := c.AllowPremiumModels
+	if policy == nil {
+		return false
+	}
+	for _, allowed := range policy.families {
+		if strings.EqualFold(family, allowed) {
+			return true
+		}
+	}
+	return policy.all
+}
+
+// PremiumAlternative returns the premium family and its fallback for a model ID.
 // The alternative is a family so it can track the current model version.
-func PremiumAlternative(backend, id string) string {
+func PremiumAlternative(backend, id string) (family, alternative string) {
 	id = strings.ToLower(id)
 	switch {
-	case backend == "codex" && strings.Contains(id, "astra"):
-		return "sol"
-	case backend == "claude" && strings.Contains(id, "fable"):
-		return "opus"
+	case backend == "codex" && strings.Contains(id, premiumAstra):
+		return premiumAstra, "sol"
+	case backend == "claude" && strings.Contains(id, premiumFable):
+		return premiumFable, "opus"
 	default:
-		return ""
+		return "", ""
 	}
 }
 
 func (c Config) GatePremium(backend string, model Model) (Model, string) {
-	if alternative := PremiumAlternative(backend, model.Model); alternative != "" && !c.PremiumModelsAllowed() {
+	if family, alternative := PremiumAlternative(backend, model.Model); family != "" && !c.PremiumAllowed(family) {
 		reason := fmt.Sprintf("%s (premium: not allowed → %s)", model.Model, alternative)
 		model.Model = alternative
 		return model, reason
@@ -163,7 +210,7 @@ func decode(path string, data []byte) (Config, error) {
 		GitSync              *bool              `json:"git_sync"`
 		AdaptiveDelegation   *bool              `json:"adaptive_delegation"`
 		UsageStatusLine      *bool              `json:"usage_statusline"`
-		AllowPremiumModels   *bool              `json:"allow_premium_models"`
+		AllowPremiumModels   *PremiumPolicy     `json:"allow_premium_models"`
 		Plans                map[string]string  `json:"plans"`
 		Capacity             map[string]float64 `json:"capacity"`
 	}

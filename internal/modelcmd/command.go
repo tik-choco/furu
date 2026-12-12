@@ -179,8 +179,8 @@ func (e *editor) save(target, backend string, change config.Model) error {
 		return err
 	}
 	e.cfg = cfg
-	if change.Model != "" && models.PremiumLabel(e.cfg, e.catalog, backend, change.Model) != "" {
-		fmt.Fprintln(e.stderr, `furu: premium model saved; set "allow_premium_models": true in config.json to enable it`)
+	if family, _ := e.catalog.BlockedPremium(e.cfg, backend, change.Model); family != "" {
+		fmt.Fprintf(e.stderr, "furu: premium model saved. In config.json, add %q to the allow_premium_models list or set the field to true.\n", family)
 	}
 	e.show()
 	return nil
@@ -239,7 +239,7 @@ func (e *editor) validateModel(backend, value string) error {
 	}
 	// Premium IDs may be absent from the currently entitled catalog. Save
 	// the explicit choice and apply the execution gate independently.
-	if config.PremiumAlternative(backend, value) != "" {
+	if family, _ := config.PremiumAlternative(backend, value); family != "" {
 		return nil
 	}
 	if models.IsFamily(value) {

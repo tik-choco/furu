@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,31 +17,77 @@ func TestLoadMissing(t *testing.T) {
 }
 
 func TestPremiumPolicyAndDefaults(t *testing.T) {
-	for _, input := range []string{`{}`, `{"allow_premium_models":false}`, `{"allow_premium_models":true}`} {
-		cfg, err := decode("config.json", []byte(input))
-		if err != nil {
-			t.Fatal(err)
-		}
-		allow := strings.Contains(input, "true")
-		if cfg.PremiumModelsAllowed() != allow || cfg.Tiers["very_hard"].Codex != (Model{Model: "sol", Effort: "xhigh"}) ||
-			cfg.Tiers["very_hard"].Agy != (Model{Model: "gemini-neon", Effort: "xhigh"}) || cfg.OrchestratorAgy.Model != "gemini-pro-orchestrator-neon" {
-			t.Fatal(cfg)
-		}
-		for _, tc := range []struct{ backend, id, alternative string }{
-			{"codex", "astra", "sol"}, {"codex", "GPT-6.2-ASTRA", "sol"},
-			{"claude", "claude-FABLE-5-2", "opus"}, {"claude", "fable", "opus"},
-			{"codex", "sol", ""}, {"claude", "opus", ""}, {"agy", "gemini-carbon", ""},
-		} {
-			want := tc.id
-			blocked := !allow && tc.alternative != ""
-			if blocked {
-				want = tc.alternative
+	for _, policy := range []struct {
+		name, value  string
+		astra, fable bool
+	}{
+		{"omitted", "", false, false},
+		{"false", `false`, false, false},
+		{"true", `true`, true, true},
+		{"astra only", `["astra"]`, true, false},
+		{"fable only", `["fable"]`, false, true},
+		{"both", `["astra","fable"]`, true, true},
+		{"empty list", `[]`, false, false},
+		{"mixed case", `["AsTrA"]`, true, false},
+	} {
+		t.Run(policy.name, func(t *testing.T) {
+			input := `{}`
+			if policy.value != "" {
+				input = `{"allow_premium_models":` + policy.value + `}`
 			}
-			got, note := cfg.GatePremium(tc.backend, Model{Model: tc.id, Effort: "xhigh"})
-			if got != (Model{Model: want, Effort: "xhigh"}) || (note != "") != blocked {
-				t.Fatal(tc, got, note)
+			cfg, err := loadFile(writeConfig(t, input))
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
+			if cfg.PremiumAllowed("ASTRA") != policy.astra || cfg.PremiumAllowed("FABLE") != policy.fable {
+				t.Errorf("unexpected family permissions for %s", input)
+			}
+			if cfg.Tiers["very_hard"].Codex != (Model{Model: "sol", Effort: "xhigh"}) ||
+				cfg.Tiers["very_hard"].Agy != (Model{Model: "gemini-neon", Effort: "xhigh"}) || cfg.OrchestratorAgy.Model != "gemini-pro-orchestrator-neon" {
+				t.Fatal(cfg)
+			}
+			for _, model := range []struct {
+				backend, id, alternative string
+				allowed                  bool
+			}{
+				{"codex", "astra", "sol", policy.astra},
+				{"codex", "GPT-6.2-ASTRA", "sol", policy.astra},
+				{"claude", "claude-FABLE-5-2", "opus", policy.fable},
+				{"claude", "fable", "opus", policy.fable},
+				{"codex", "sol", "", true},
+				{"claude", "opus", "", true},
+				{"agy", "gemini-carbon", "", true},
+			} {
+				want := model.id
+				if !model.allowed {
+					want = model.alternative
+				}
+				got, note := cfg.GatePremium(model.backend, Model{Model: model.id, Effort: "xhigh"})
+				if got != (Model{Model: want, Effort: "xhigh"}) || (note == "") != model.allowed {
+					t.Errorf("%s %s gated to %+v with note %q, want %s at xhigh (allowed: %t)", model.backend, model.id, got, note, want, model.allowed)
+				}
+			}
+			data, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc map[string]json.RawMessage
+			if err := json.Unmarshal(data, &doc); err != nil {
+				t.Fatal(err)
+			}
+			if got := string(doc["allow_premium_models"]); got != policy.value {
+				t.Errorf("marshaled policy = %q, want %q", got, policy.value)
+			}
+		})
+	}
+}
+
+func TestLoadInvalidPremiumFamily(t *testing.T) {
+	path := writeConfig(t, `{"allow_premium_models":["astra","unknown"]}`)
+	_, err := loadFile(path)
+	if err == nil || !strings.Contains(err.Error(), path) ||
+		!strings.Contains(err.Error(), `allow_premium_models: unknown family "unknown" (valid values: astra, fable)`) {
+		t.Fatalf("expected config path, invalid family, and valid values in error, got %v", err)
 	}
 }
 

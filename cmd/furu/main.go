@@ -125,8 +125,9 @@ func run(args []string) (int, error) {
 			fmt.Fprintln(os.Stdout, path)
 			encoder := json.NewEncoder(os.Stdout)
 			encoder.SetIndent("", "  ")
-			allowPremium := cfg.PremiumModelsAllowed()
-			cfg.AllowPremiumModels = &allowPremium
+			if cfg.AllowPremiumModels == nil {
+				cfg.AllowPremiumModels = &config.PremiumPolicy{}
+			}
 			if err := encoder.Encode(cfg); err != nil {
 				return 1, err
 			}

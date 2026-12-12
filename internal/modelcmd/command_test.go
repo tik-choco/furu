@@ -24,6 +24,7 @@ func TestSetAndResetPreserveOtherFields(t *testing.T) {
 		}
 	}
 	const initial = `{
+		"allow_premium_models": ["AsTrA"],
 		"worker_timeout_minutes": 45,
 		"orchestrator": {"model":"claude-test-id"},
 		"tiers": {
@@ -40,6 +41,7 @@ func TestSetAndResetPreserveOtherFields(t *testing.T) {
 	}
 	run("set", "h", "cx", "gpt-6.3-sol")
 	assertConfig(t, e.path, `{
+		"allow_premium_models": ["AsTrA"],
 		"worker_timeout_minutes": 45,
 		"orchestrator": {"model":"claude-test-id"},
 		"tiers": {
@@ -58,6 +60,7 @@ func TestSetAndResetPreserveOtherFields(t *testing.T) {
 	}
 	run("reset", "h")
 	assertConfig(t, e.path, `{
+		"allow_premium_models": ["AsTrA"],
 		"worker_timeout_minutes": 45,
 		"orchestrator": {"effort":"max","model":"claude-test-id"},
 		"tiers": {
@@ -66,7 +69,7 @@ func TestSetAndResetPreserveOtherFields(t *testing.T) {
 		}
 	}`)
 	run("reset")
-	assertConfig(t, e.path, `{"worker_timeout_minutes":45,"tiers":{"custom":{"codex":{"model":"gpt-custom"}}}}`)
+	assertConfig(t, e.path, `{"allow_premium_models":["AsTrA"],"worker_timeout_minutes":45,"tiers":{"custom":{"codex":{"model":"gpt-custom"}}}}`)
 	if e.cfg.Orchestrator != config.Defaults().Orchestrator || e.cfg.Tiers["hard"] != config.Defaults().Tiers["hard"] {
 		t.Errorf("defaults were not restored: %+v", e.cfg)
 	}
@@ -97,16 +100,27 @@ func TestPremiumSettingsDisplay(t *testing.T) {
 			t.Fatal(out.String())
 		}
 	}
-	if !strings.Contains(warnings.String(), `"allow_premium_models": true`) {
-		t.Fatal(warnings.String())
+	for _, family := range []string{`"astra"`, `"fable"`} {
+		if !strings.Contains(warnings.String(), "add "+family+" to the allow_premium_models list or set the field to true") {
+			t.Fatal(warnings.String())
+		}
 	}
 	out.Reset()
 	models.PrintPremiumWarnings(out, e.cfg, e.catalog)
 	if !strings.Contains(out.String(), "premium: not allowed → sol") || !strings.Contains(out.String(), "premium: not allowed → opus") {
 		t.Fatal(out.String())
 	}
-	on := true
-	e.cfg.AllowPremiumModels = &on
+	if err := json.Unmarshal([]byte(`["astra"]`), &e.cfg.AllowPremiumModels); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	models.PrintPremiumWarnings(out, e.cfg, e.catalog)
+	if strings.Contains(out.String(), "premium: not allowed → sol") || !strings.Contains(out.String(), "premium: not allowed → opus") {
+		t.Fatal(out.String())
+	}
+	if err := json.Unmarshal([]byte(`true`), &e.cfg.AllowPremiumModels); err != nil {
+		t.Fatal(err)
+	}
 	out.Reset()
 	models.PrintPremiumWarnings(out, e.cfg, e.catalog)
 	if out.Len() != 0 {

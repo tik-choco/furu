@@ -52,7 +52,9 @@ func TestPremiumWorkerExecutionAndUsage(t *testing.T) {
 		for _, allow := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/%s/%t", tc.backend, tc.configured, allow), func(t *testing.T) {
 				r := testRunner(t, "premium")
-				r.cfg.AllowPremiumModels = &allow
+				if err := json.Unmarshal(fmt.Appendf(nil, "%t", allow), &r.cfg.AllowPremiumModels); err != nil {
+					t.Fatal(err)
+				}
 				tier := r.cfg.Tiers["very_hard"]
 				model := config.Model{Model: tc.configured, Effort: "xhigh"}
 				if tc.backend == "codex" {
