@@ -589,6 +589,27 @@ func TestWorkerProcess(t *testing.T) {
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"type": "turn.failed", "error": map[string]string{"message": message}})
 			os.Exit(1)
 		}
+		if mode == "codex-warning-only" || strings.HasPrefix(mode, "codex-turn-failed") {
+			fmt.Fprint(os.Stderr, "WARNING: approval dummy")
+			fmt.Fprintln(os.Stdout, `{"type":"thread.started","thread_id":"dummy"}`+"\n"+`{"type":"turn.started"}`)
+			if mode == "codex-warning-only" {
+				os.Exit(1)
+			}
+			if mode == "codex-turn-failed-large" {
+				line := `{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"` + strings.Repeat("x", 1000) + `"}}`
+				for range 1500 {
+					fmt.Fprintln(os.Stdout, line)
+				}
+			}
+			message := "This content was flagged for possible cybersecurity risk. dummy"
+			if mode == "codex-turn-failed-other" {
+				message = "stream disconnected before completion"
+			}
+			encoder := json.NewEncoder(os.Stdout)
+			_ = encoder.Encode(map[string]any{"type": "error", "message": message})
+			_ = encoder.Encode(map[string]any{"type": "turn.failed", "error": map[string]string{"message": message}})
+			os.Exit(1)
+		}
 		if mode == "worker-failure" {
 			fmt.Fprint(os.Stderr, "old output"+strings.Repeat("x", stderrLimit)+"tail")
 			os.Exit(23)

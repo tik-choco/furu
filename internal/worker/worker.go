@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -464,6 +465,7 @@ func (r *Runner) run(ctx context.Context, backend, path string, model config.Mod
 	var args []string
 	var stdout bytes.Buffer
 	var proof modelProof
+	var reason codexFailure
 	var outputPath string
 	var agyStream bool
 	if backend == "codex" {
@@ -509,7 +511,7 @@ func (r *Runner) run(ctx context.Context, backend, path string, model config.Mod
 	}
 	cmd.Stderr = stderr
 	if backend == "codex" {
-		cmd.Stdout = &proof
+		cmd.Stdout = io.MultiWriter(&proof, &reason)
 	} else {
 		cmd.Stdout = &stdout
 	}
@@ -535,7 +537,7 @@ func (r *Runner) run(ctx context.Context, backend, path string, model config.Mod
 	if backend == "claude" {
 		return claudeResult(stdout.Bytes(), err)
 	}
-	if err != nil {
+	if err := reason.wrap(err); err != nil {
 		return "", true, err
 	}
 	report, err := os.ReadFile(outputPath)
@@ -591,6 +593,11 @@ func failure(contextErr, err error, stderr []byte) string {
 	}
 	if contextErr != nil && errors.As(err, &exit) {
 		message += fmt.Sprintf(" (exit code %d)", exit.ExitCode())
+	}
+	// Put the reported reason before stderr, which may hold only warnings.
+	var reported *codexError
+	if errors.As(err, &reported) {
+		message += "\n" + reported.report()
 	}
 	if len(stderr) > 0 {
 		message += "\nstderr:\n" + string(stderr)
