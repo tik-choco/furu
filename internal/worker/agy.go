@@ -128,7 +128,7 @@ func agyResult(data []byte, runErr error) (string, error) {
 	if strings.TrimSpace(report) == "" {
 		message := "agy returned an empty response"
 		if len(denied) > 0 {
-			message += "; denied actions: " + strings.Join(denied, ", ")
+			return "", &agyDeniedError{message: message + "; denied actions: " + strings.Join(denied, ", ")}
 		}
 		return "", errors.New(message)
 	}

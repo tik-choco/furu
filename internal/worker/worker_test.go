@@ -527,6 +527,15 @@ func TestWorkerProcess(t *testing.T) {
 				os.Exit(1)
 			}
 			switch mode {
+			case "agy-denied", "agy-denied-edit", "agy-denied-sandboxed":
+				if mode != "agy-denied-sandboxed" {
+					os.WriteFile(args[slices.Index(args, "--log-file")+1], []byte("Terminal sandbox unavailable: AppArmor\n"), 0600)
+				}
+				if mode == "agy-denied-edit" {
+					os.WriteFile("edited.txt", []byte("partial"), 0600)
+				}
+				fmt.Fprintln(os.Stdout, `{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}`)
+				os.Exit(0)
 			case "agy-error":
 				fmt.Fprintln(os.Stdout, `{"status":"ERROR","response":"","error":"invalid model selection"}`)
 				fmt.Fprint(os.Stderr, strings.Repeat("x", stderrLimit)+"tail")

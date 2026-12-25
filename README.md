@@ -150,6 +150,13 @@ Claude は `claude auth status` の `subscriptionType` / `planTier`、Codex は 
 
 調査のみ（`write=false`）は `--mode plan --sandbox`、書き込みあり（`write=true`）は `--mode accept-edits --sandbox` とセッション内の `toolPermission: proceed-in-sandbox` で実行します。既存の権限ルールに従い、永続設定は変更しません。
 
+agy のサンドボックスを使えない環境では、コマンドの実行がすべて拒否されます。Ubuntu では AppArmor が非特権ユーザー名前空間を制限しているときに起こります（`kernel.apparmor_restrict_unprivileged_userns = 1`）。使うには、agy に `userns` を許可する AppArmor プロファイルを追加してください。
+
+拒否されて回答がなく、agy のログでサンドボックスを使えないと確認できたとき、furu は次のように動きます。
+
+- `backend=auto` で、Git の作業ツリーが開始前から変わっていなければ、別の worker でやり直します。変更がある場合、Git の外、作業ディレクトリ外の画像を渡した場合は、二重の作業を避けるためやり直しません。Git が無視するファイルの変更は確認しません。
+- その後 1 時間は、同じ `write` の値の `backend=auto` で agy を選びません。`backend=agy` の指定では、そのまま実行します。
+
 | tier | agy の既定モデル | effort |
 | --- | --- | --- |
 | simple | gemini-hydrogen | low |

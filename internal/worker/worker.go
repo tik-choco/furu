@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tik-choco/furu/internal/cli"
@@ -48,6 +49,7 @@ type Runner struct {
 	cachePath       string
 	catalogCache    probeCache[catalogProbe]
 	agyCatalogCache probeCache[agyCatalogProbe]
+	agyBlocked      [2]atomic.Int64 // indexed by blockIndex; Unix nanoseconds
 }
 
 type loginProbe struct{ path, reason string }
@@ -200,6 +202,9 @@ func (r *Runner) Run(ctx context.Context, request Request) Result {
 				}
 			}
 		}
+		if auto && r.agyIsBlocked(request.Write) {
+			ag.Unavailable = true
+		}
 		candidates["agy"] = ag
 		if auto {
 			backend, routing = decide()
@@ -291,11 +296,27 @@ func (r *Runner) Run(ctx context.Context, request Request) Result {
 				err = fmt.Errorf("%s usage exhausted for %s", backend, model.Model)
 			}
 		}
+		var before string
 		if err == nil {
+			// Files outside the worktree cannot be checked, so leave it empty.
+			if auto && backend == "agy" && len(extraDirs) == 0 {
+				before, _ = worktreeState(ctx, cwd)
+			}
 			report, started, err = r.run(ctx, backend, path, model, cwd, request, extraDirs, &stderr)
 		}
-		// The only exception to no retry after start is a structured, proven
-		// pre-work model rejection. Retry once within the same backend.
+		// Without a sandbox agy cannot run commands. If the worktree is also
+		// unchanged, no work was done and another backend may take over.
+		var denied *agyDeniedError
+		if started && ctx.Err() == nil && errors.As(err, &denied) && denied.noSandbox {
+			r.blockAgy(request.Write)
+			if before != "" {
+				if after, stateErr := worktreeState(ctx, cwd); stateErr == nil && after == before {
+					started = false
+				}
+			}
+		}
+		// Besides the denial above, the only exception to no retry after start
+		// is a structured, proven pre-work model rejection. Retry once within the same backend.
 		var rejected *modelSelectionError
 		if started && ctx.Err() == nil && errors.As(err, &rejected) {
 			var next config.Model
@@ -468,6 +489,7 @@ func (r *Runner) run(ctx context.Context, backend, path string, model config.Mod
 	var reason codexFailure
 	var outputPath string
 	var agyStream bool
+	var agyLog string
 	if backend == "codex" {
 		file, err := os.CreateTemp("", "furu-codex-*.txt")
 		if err != nil {
@@ -497,6 +519,12 @@ func (r *Runner) run(ctx context.Context, backend, path string, model config.Mod
 			args = append([]string{"--input-format", "stream-json", "--output-format", "stream-json"}, agyOptions(model, request.Write, extraDirs)...)
 		} else {
 			args = agyArgs(model, request.Write, task, extraDirs)
+		}
+		if file, err := os.CreateTemp("", "furu-agy-*.log"); err == nil {
+			agyLog = file.Name()
+			defer os.Remove(agyLog)
+			file.Close()
+			args = append(args, "--log-file", agyLog)
 		}
 	}
 	cmd, err := r.command(ctx, path, args...)
@@ -529,9 +557,11 @@ func (r *Runner) run(ctx context.Context, backend, path string, model config.Mod
 	if backend == "agy" {
 		if agyStream {
 			report, err := agyStreamResult(stdout.Bytes(), err)
+			markNoSandbox(err, agyLog)
 			return report, true, err
 		}
 		report, err := agyResult(stdout.Bytes(), err)
+		markNoSandbox(err, agyLog)
 		return report, true, err
 	}
 	if backend == "claude" {
